@@ -306,11 +306,12 @@ namespace GameCore.DebugTools
         {
             triggeredLabel = null;
 #if ENABLE_LEGACY_INPUT_MANAGER
-            EnsureInitialized();
+            if (!s_AttributeScanDone || s_Commands.Count == 0) return false;
             for (int i = 0; i < s_Commands.Count; i++)
             {
                 var cmd = s_Commands[i];
-                if (cmd.Hotkey != KeyCode.None && cmd.Kind == DebugCommandKind.Action && cmd.IsAlive() && Input.GetKeyDown(cmd.Hotkey))
+                if (cmd.Hotkey == KeyCode.None) continue;
+                if (cmd.Kind == DebugCommandKind.Action && cmd.IsAlive() && Input.GetKeyDown(cmd.Hotkey))
                 {
                     try
                     {
