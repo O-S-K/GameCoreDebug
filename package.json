@@ -1,0 +1,10 @@
+{
+  "name": "com.gamecore.debug",
+  "version": "1.0.0",
+  "displayName": "GameCore Debug Console & Live Inspector",
+  "description": "Standalone, zero-prefab, Release-stripped in-game Debug Overlay for GameCore Modular Framework: FPS/RAM/TimeScale mini bar, 300-line Console with Collapse & Copy, [DebugCommand] Cheat Registry, Core UI/Audio/Storage/Pool Live Inspector, and Device/Quality/FPS System tab.",
+  "unity": "6000.0",
+  "dependencies": {
+    "com.gamecore.framework": "1.0.0"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "name": "GameCore.Debug",
+  "rootNamespace": "GameCore.DebugTools",
+  "references": [
+    "GameCore.Core",
+    "GameCore.Modules",
+    "UniTask"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}
