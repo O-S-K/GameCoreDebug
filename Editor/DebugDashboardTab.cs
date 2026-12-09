@@ -93,13 +93,13 @@ namespace GameCore.DebugTools.Editor
             GameCoreDashboardStyles.EndCard();
 
             GameCoreDashboardStyles.BeginCard(
-                "QA Webhook Sink (Discord / Slack)",
-                "Optional 1-tap upload of Bug Reports (summary + screenshot + logs) from QA devices.");
+                "QA Webhook Sink (Telegram Bot / Discord / Custom)",
+                "Optional 1-tap upload of Bug Reports (summary + screenshot + logs) from QA devices straight to Telegram or Discord.");
 
             var cfg = DebugWebhookConfigSO.LoadFromResources();
             if (cfg == null)
             {
-                EditorGUILayout.HelpBox("No Resources/GameCoreDebugWebhookConfig.asset found. Create one to enable QA Webhook uploads.", MessageType.Info);
+                EditorGUILayout.HelpBox("No Resources/GameCoreDebugWebhookConfig.asset found. Create one to enable Telegram / Discord QA uploads.", MessageType.Info);
                 if (GUILayout.Button("Create QA Webhook Config Asset", GUILayout.Width(220f)))
                 {
                     const string resDir = "Assets/Resources";
@@ -115,7 +115,10 @@ namespace GameCore.DebugTools.Editor
             else
             {
                 EditorGUILayout.BeginHorizontal();
-                EditorGUILayout.LabelField("Status", cfg.IsValid ? $"ENABLED ({cfg.ChannelLabel})" : "Disabled / Missing URL");
+                string statusText = cfg.IsValid
+                    ? $"ENABLED • {cfg.Provider} ({cfg.ChannelLabel})"
+                    : $"Disabled / Incomplete ({cfg.Provider})";
+                EditorGUILayout.LabelField("Status", statusText);
                 if (GUILayout.Button("Select Config Asset", GUILayout.Width(150f)))
                 {
                     Selection.activeObject = cfg;

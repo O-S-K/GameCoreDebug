@@ -1185,16 +1185,45 @@ namespace GameCore.DebugTools
                    .Label(out _leakDeltaText, 10, FontStyle.Normal, 86f);
             _leakDeltaText.text = _sampler.FormatBaselineDelta();
 
-            // 3. Bug Report & History Browser
-            var bugSec = new DebugUIBuilder(content, "QA Bug Report & History");
+            // 3. Bug Report & History Browser + 1-Tap Telegram/Discord QA Send
+            var bugSec = new DebugUIBuilder(content, "QA Bug Report & History (Telegram / Discord)");
             _ownedBuilders.Add(bugSec);
             bugSec.Foldout(true);
-            CreateButton(bugSec.Content, "Save Full Bug Report (6 Files + Screenshot)", () => CaptureBugReportAsync().Forget(), AccentColor, 26f);
+            var bugBtnRow = CreateRect("BugBtnRow", bugSec.Content);
+            SetFixedHeight(bugBtnRow.gameObject, 28f);
+            var bhlg = bugBtnRow.gameObject.AddComponent<HorizontalLayoutGroup>();
+            bhlg.spacing = 4f; bhlg.childControlHeight = true; bhlg.childControlWidth = true;
+            bhlg.childForceExpandHeight = true; bhlg.childForceExpandWidth = true;
+            CreateButton(bugBtnRow, "Save Bug Report (6 Files)", () => CaptureBugReportAsync(sendToWebhook: false).Forget(), AccentColor, 26f);
+            CreateButton(bugBtnRow, "Capture & Send (TG/Discord)", () => CaptureBugReportAsync(sendToWebhook: true).Forget(), SuccessColor, 26f);
 
             _reportHistoryHost = CreateRect("ReportHistory", bugSec.Content);
             var rvlg = _reportHistoryHost.gameObject.AddComponent<VerticalLayoutGroup>();
             rvlg.spacing = 3f; rvlg.childControlHeight = true; rvlg.childControlWidth = true; rvlg.childForceExpandWidth = true;
             _reportHistoryHost.gameObject.AddComponent<ContentSizeFitter>().verticalFit = ContentSizeFitter.FitMode.PreferredSize;
+
+            // 3B. Performance & Device Tier Live Control (Core.Performance)
+            var tierSec = new DebugUIBuilder(content, "Performance & Device Tiers (Core.Performance)");
+            _ownedBuilders.Add(tierSec);
+            tierSec.Foldout(true);
+            var tierRow = CreateRect("TierBtns", tierSec.Content);
+            SetFixedHeight(tierRow.gameObject, 28f);
+            var thlg = tierRow.gameObject.AddComponent<HorizontalLayoutGroup>();
+            thlg.spacing = 4f; thlg.childControlHeight = true; thlg.childControlWidth = true;
+            thlg.childForceExpandHeight = true; thlg.childForceExpandWidth = true;
+            CreateButton(tierRow, "Low", () => SetPerfTier(Abstractions.DeviceTier.Low), RowAltColor, 26f);
+            CreateButton(tierRow, "Medium", () => SetPerfTier(Abstractions.DeviceTier.Medium), RowAltColor, 26f);
+            CreateButton(tierRow, "High", () => SetPerfTier(Abstractions.DeviceTier.High), RowAltColor, 26f);
+            CreateButton(tierRow, "Ultra", () => SetPerfTier(Abstractions.DeviceTier.Ultra), RowAltColor, 26f);
+            CreateButton(tierSec.Content, "Toggle Adaptive Thermal Guard / Battery Saver", () =>
+            {
+                if (Core.TryGet<Abstractions.IPerformanceService>(out var perf))
+                {
+                    perf.SetAdaptiveGuardEnabled(!perf.AdaptiveGuardEnabled);
+                    ShowStatus($"Adaptive Guard: {(perf.AdaptiveGuardEnabled ? "ON" : "OFF")} | Tier={perf.ActiveTier} | Scale={perf.RenderScale:0.00}x");
+                }
+                else ShowStatus("IPerformanceService not registered.");
+            }, RowAltColor, 24f);
 
             // 4. Shell Appearance (Opacity, Theme, Target FPS, Quality) & Device Info
             var sysSec = new DebugUIBuilder(content, "Window Settings & Device Info");
@@ -1275,6 +1304,12 @@ namespace GameCore.DebugTools
                     ShowStatus($"Copied path: {name}");
                 }, RowAltColor, 22f);
 
+                var send = CreateButton(row, "Send", () =>
+                {
+                    SendSavedReportAsync(dir).Forget();
+                }, SuccessColor, 22f);
+                SetFixedWidth(send.gameObject, 44f);
+
                 var del = CreateButton(row, "Del", () =>
                 {
                     DebugBugReporter.DeleteReport(dir);
@@ -1347,11 +1382,43 @@ namespace GameCore.DebugTools
             }
         }
 
-        private async UniTaskVoid CaptureBugReportAsync()
+        private async UniTaskVoid CaptureBugReportAsync(bool sendToWebhook = false)
         {
             string dir = await DebugBugReporter.CaptureAsync(_canvas, _sampler);
             RefreshBugReportHistory();
-            ShowStatus($"Bug Report saved: {System.IO.Path.GetFileName(dir)}");
+            if (!sendToWebhook)
+            {
+                ShowStatus($"Bug Report saved: {System.IO.Path.GetFileName(dir)}");
+                return;
+            }
+
+            ShowStatus("Sending report to QA Webhook...");
+            var res = await DebugBugReporter.SendToWebhookAsync(dir);
+            ShowStatus(res.Success
+                ? $"Sent {System.IO.Path.GetFileName(dir)} (HTTP {res.StatusCode})"
+                : $"Webhook failed: {res.ErrorMessage}");
+        }
+
+        private async UniTaskVoid SendSavedReportAsync(string dir)
+        {
+            ShowStatus("Sending saved report...");
+            var res = await DebugBugReporter.SendToWebhookAsync(dir);
+            ShowStatus(res.Success
+                ? $"Sent {System.IO.Path.GetFileName(dir)} (HTTP {res.StatusCode})"
+                : $"Webhook failed: {res.ErrorMessage}");
+        }
+
+        private void SetPerfTier(Abstractions.DeviceTier tier)
+        {
+            if (Core.TryGet<Abstractions.IPerformanceService>(out var perf))
+            {
+                perf.SetTier(tier, persist: false);
+                ShowStatus($"Performance Tier -> {perf.ActiveTier} ({perf.TargetFrameRate} FPS, Scale {perf.RenderScale:0.00}x)");
+            }
+            else
+            {
+                ShowStatus("IPerformanceService not registered in this scene.");
+            }
         }
 
         private static void ApplyTimeScale(float scale)
