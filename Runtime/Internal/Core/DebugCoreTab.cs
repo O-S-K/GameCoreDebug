@@ -46,6 +46,12 @@ namespace GameCore.DebugTools
         private string _selectedSaveKey;
         private Text _networkFeedText;
         private Text _eventFeedText;
+        private Text _tickSummaryText;
+
+        private static readonly TickGroup[] s_InspectTickGroups =
+        {
+            TickGroup.Gameplay, TickGroup.Player, TickGroup.Enemy, TickGroup.Vfx
+        };
 
         // Live EventBus & WebRequest feeds (zero-overhead static hooks!)
         private readonly Dictionary<string, int> _eventCounts = new(16);
@@ -62,6 +68,7 @@ namespace GameCore.DebugTools
             WebService.OnGlobalWebRequestCompleted += HandleWebRequestCompleted;
 
             BuildUiSection(scrollContent);
+            BuildTickManagerSection(scrollContent);
             BuildPoolSection(scrollContent);
             BuildSceneJumperSection(scrollContent);
             BuildStorageInspectorSection(scrollContent);
@@ -117,6 +124,69 @@ namespace GameCore.DebugTools
             var vlg = _uiJumpHost.gameObject.AddComponent<VerticalLayoutGroup>();
             vlg.spacing = 3f; vlg.childControlHeight = true; vlg.childControlWidth = true; vlg.childForceExpandWidth = true;
             _uiJumpHost.gameObject.AddComponent<ContentSizeFitter>().verticalFit = ContentSizeFitter.FitMode.PreferredSize;
+        }
+
+        private void BuildTickManagerSection(RectTransform content)
+        {
+            var sec = new DebugUIBuilder(content, "Update Manager & Groups (Core.Tick)");
+            _builders.Add(sec);
+            sec.Foldout(false)
+               .Label(out _tickSummaryText, 11, FontStyle.Normal, 32f);
+
+            for (int i = 0; i < s_InspectTickGroups.Length; i++)
+            {
+                var grp = s_InspectTickGroups[i];
+                var row = CreateRect("TickGrp_" + grp, sec.Content);
+                SetFixedHeight(row.gameObject, 26f);
+                var hlg = row.gameObject.AddComponent<HorizontalLayoutGroup>();
+                hlg.spacing = 4f; hlg.childControlHeight = true; hlg.childControlWidth = true;
+                hlg.childForceExpandHeight = true; hlg.childForceExpandWidth = false;
+
+                var lbl = CreateText("Lbl", row, grp.ToString(), 11, FontStyle.Bold, TextColor);
+                SetFixedWidth(lbl.gameObject, 78f);
+
+                CreateButton(row, "Pause/Play", () =>
+                {
+                    if (Core.TryGet<ITickService>(out var tick))
+                    {
+                        bool next = !tick.IsGroupPaused(grp);
+                        tick.SetGroupPaused(grp, next);
+                        _showStatus?.Invoke($"TickGroup.{grp} {(next ? "PAUSED" : "RESUMED")}.");
+                        Refresh();
+                    }
+                }, RowAltColor, 24f);
+
+                CreateButton(row, "0.25x", () =>
+                {
+                    if (Core.TryGet<ITickService>(out var tick))
+                    {
+                        tick.SetGroupTimeScale(grp, 0.25f);
+                        _showStatus?.Invoke($"TickGroup.{grp} set to 0.25x Bullet-Time.");
+                        Refresh();
+                    }
+                }, RowAltColor, 24f);
+
+                CreateButton(row, "1.0x", () =>
+                {
+                    if (Core.TryGet<ITickService>(out var tick))
+                    {
+                        tick.SetGroupTimeScale(grp, 1f);
+                        tick.SetGroupPaused(grp, false);
+                        _showStatus?.Invoke($"TickGroup.{grp} restored to 1.0x.");
+                        Refresh();
+                    }
+                }, AccentColor, 24f);
+            }
+
+            sec.Button("Reset All TickGroups (1.0x, Unpaused)", () =>
+            {
+                if (Core.TryGet<ITickService>(out var tick))
+                {
+                    tick.ResetAllGroups();
+                    _showStatus?.Invoke("Reset all TickGroups to 1.0x.");
+                    Refresh();
+                }
+            });
         }
 
         private void BuildPoolSection(RectTransform content)
@@ -310,6 +380,14 @@ namespace GameCore.DebugTools
                     _lastViewCount = views.Count;
                     RebuildUiJumpButtons(views);
                 }
+            }
+
+            // 1b. Core.Tick Update Manager
+            if (_tickSummaryText != null && Core.TryGet<ITickService>(out var tickSvc))
+            {
+                _tickSummaryText.text =
+                    $"Update: {tickSvc.TickableCount}  |  Unscaled: {tickSvc.UnscaledTickableCount}  |  Fixed: {tickSvc.FixedTickableCount}  |  Late: {tickSvc.LateTickableCount}  |  Intervals: {tickSvc.IntervalTaskCount}\n" +
+                    $"Gameplay: {(tickSvc.IsGroupPaused(TickGroup.Gameplay) ? "PAUSED" : $"{tickSvc.GetGroupTimeScale(TickGroup.Gameplay):0.##}x")}  |  Enemy: {(tickSvc.IsGroupPaused(TickGroup.Enemy) ? "PAUSED" : $"{tickSvc.GetGroupTimeScale(TickGroup.Enemy):0.##}x")}  |  Player: {(tickSvc.IsGroupPaused(TickGroup.Player) ? "PAUSED" : $"{tickSvc.GetGroupTimeScale(TickGroup.Player):0.##}x")}";
             }
 
             // 2. Pool
