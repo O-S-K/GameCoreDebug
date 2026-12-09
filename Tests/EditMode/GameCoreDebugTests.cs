@@ -383,14 +383,17 @@ public static class MyLogger
     public static void Success(string msg) { Debug.Log(msg); }
 }");
 
-                // Consumer script with Debug.Log*, Core.Log.*, custom [DebugFilter] call, and an unused dead method
-                System.IO.File.WriteAllText(System.IO.Path.Combine(scriptsDir, "TankShooting.cs"), @"
+                // Consumer script with Debug.Log*, multi-line Debug.Log, Debug.Assert, custom [DebugFilter] call, and an unused dead method
+                string tankPath = System.IO.Path.Combine(scriptsDir, "TankShooting.cs");
+                string originalTankCode = @"
 using UnityEngine;
 public class TankShooting : MonoBehaviour
 {
     void Start()
     {
-        Debug.Log(""<color=green>SYSTEMS ONLINE</color>"");
+        Debug.Log(
+            ""<color=green>SYSTEMS ONLINE</color>"",
+            this);
         MyLogger.Success(""Tank ready"");
         Fire();
     }
@@ -399,22 +402,25 @@ public class TankShooting : MonoBehaviour
     {
         Debug.LogWarning(""MUZZLE FLASH"");
         Debug.LogError(""OVERHEAT!"");
+        Debug.Assert(true, ""Ammo positive"");
     }
 
     private void DeadUnusedHelper()
     {
         Debug.Log(""Never called anywhere"");
     }
-}");
+}";
+                System.IO.File.WriteAllText(tankPath, originalTankCode);
 
-                var scan = GameCore.DebugTools.Editor.DebugFilterScanner.ScanProject(assetsDir);
+                var scan = GameCore.DebugTools.Editor.DebugFilterScanner.ScanProject(assetsDir, includeLocalPackages: false);
                 Assert.AreEqual(2, scan.TotalScriptsWithLogs);
 
                 var tankScript = scan.AllScripts.FirstOrDefault(s => s.ScriptName == "TankShooting");
                 Assert.IsNotNull(tankScript);
-                Assert.AreEqual(3, tankScript.LogCount);   // Debug.Log + MyLogger.Success + DeadUnusedHelper's Debug.Log
-                Assert.AreEqual(1, tankScript.WarnCount);  // Debug.LogWarning
-                Assert.AreEqual(1, tankScript.ErrorCount); // Debug.LogError
+                Assert.AreEqual(3, tankScript.LogCount);    // Multi-line Debug.Log + MyLogger.Success + DeadUnusedHelper
+                Assert.AreEqual(1, tankScript.WarnCount);   // Debug.LogWarning
+                Assert.AreEqual(1, tankScript.ErrorCount);  // Debug.LogError
+                Assert.AreEqual(1, tankScript.AssertCount); // Debug.Assert
 
                 var startM = tankScript.Methods.First(m => m.MethodName == "Start");
                 var fireM = tankScript.Methods.First(m => m.MethodName == "Fire");
@@ -423,27 +429,51 @@ public class TankShooting : MonoBehaviour
                 Assert.IsFalse(fireM.IsLikelyUnused);
                 Assert.IsTrue(deadM.IsLikelyUnused);
 
-                // Tri-state mute, Solo, Presets, Script Visibility Filter & JSON persistence round-trip
+                // Multi-line statement span verified!
+                var multiLineSite = startM.Logs[0];
+                Assert.Greater(multiLineSite.EndLineNumber, multiLineSite.LineNumber);
+
+                // Tri-state mute, Line-Drift Tolerance, Live Hits, Presets, Script Visibility Filter & Undoable Multi-Line Delete
                 string stateFile = System.IO.Path.Combine(tempRoot, "state.json");
                 var state = new GameCore.DebugTools.Editor.DebugFilterState(stateFile);
                 state.SetMethodEnabled(fireM, false);
-                Assert.AreEqual((0, 2), state.CountActive(fireM));
-                Assert.AreEqual((3, 5), state.CountActive(tankScript));
+                Assert.AreEqual((0, 3), state.CountActive(fireM));
+                Assert.AreEqual((3, 6), state.CountActive(tankScript));
                 Assert.IsTrue(state.ShouldSuppress(fireM.Logs[0].AssetPath, fireM.Logs[0].LineNumber));
+                // Line-drift fallback: shifted by +7 lines inside same method still suppressed!
+                Assert.IsTrue(state.ShouldSuppress(fireM.Logs[0].AssetPath, fireM.Logs[0].LineNumber + 7, "Fire", "MUZZLE FLASH"));
+
+                // Live PlayMode hit counter
+                state.RecordHit(multiLineSite.AssetPath, multiLineSite.LineNumber);
+                state.RecordHit(multiLineSite.AssetPath, multiLineSite.LineNumber);
+                Assert.AreEqual(2, state.GetHitCount(multiLineSite));
+                state.ClearHitCounts();
+                Assert.AreEqual(0, state.GetHitCount(multiLineSite));
 
                 state.SavePreset("QuietFire");
                 state.ResetAll();
                 Assert.AreEqual(0, state.MutedCount);
                 Assert.IsTrue(state.ApplyPreset("QuietFire"));
-                Assert.AreEqual(2, state.MutedCount);
+                Assert.AreEqual(3, state.MutedCount);
 
                 state.SetScriptVisibleInWindow(tankScript.AssetPath, false);
                 Assert.IsFalse(state.IsScriptVisibleInWindow(tankScript.AssetPath));
 
                 var reloaded = GameCore.DebugTools.Editor.DebugFilterState.Load(stateFile);
-                Assert.AreEqual(2, reloaded.MutedCount);
+                Assert.AreEqual(3, reloaded.MutedCount);
                 Assert.IsFalse(reloaded.IsScriptVisibleInWindow(tankScript.AssetPath));
                 Assert.AreEqual(1, reloaded.Presets.Count);
+
+                // Undoable Multi-Line Delete + Byte-for-Byte Restore!
+                string undoDir = System.IO.Path.Combine(tempRoot, "undo");
+                int deleted = state.DeleteLogLinesWithUndo(new[] { multiLineSite }, undoDir, refreshAssetDb: false);
+                Assert.AreEqual(1, deleted);
+                Assert.IsTrue(state.CanUndoLastDelete);
+                Assert.IsFalse(System.IO.File.ReadAllText(tankPath).Contains("SYSTEMS ONLINE"));
+
+                int restored = state.UndoLastDelete(refreshAssetDb: false);
+                Assert.AreEqual(1, restored);
+                Assert.IsTrue(System.IO.File.ReadAllText(tankPath).Contains("SYSTEMS ONLINE"));
             }
             finally
             {

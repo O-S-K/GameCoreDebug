@@ -2,11 +2,11 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using UnityEditor.PackageManager;
 using UnityEngine;
 
 [assembly: InternalsVisibleTo("GameCore.Debug.Tests.EditMode")]
@@ -15,21 +15,26 @@ namespace GameCore.DebugTools.Editor
 {
     internal sealed class DebugFilterLogSite
     {
-        public string Id;              // normalizedPath|lineNumber
-        public string AssetPath;       // Assets/.../Foo.cs
+        public string Id;               // normalizedPath|startLine
+        public string DriftSignature;   // normalizedPath::methodName::snippet (survives minor line edits!)
+        public string AssetPath;        // Assets/... or Packages/com.foo/...
+        public string FullFilePath;     // Absolute OS path (supports local file: packages cleanly)
         public string ScriptName;
         public string MethodName;
-        public int LineNumber;
+        public int LineNumber;          // 1-based start line
+        public int EndLineNumber;       // 1-based end line (supports multi-line statements!)
         public DebugFilterLogKind Kind;
-        public string RawCallText;     // Full line trimmed
-        public string DisplayMessage;  // Extracted message argument (preserves rich-text <color=...>!)
-        public string CallExpression;  // e.g. Debug.Log, Core.Log.Warn, Logger.Success
+        public string RawCallText;
+        public string DisplayMessage;   // Message preview (preserves rich-text <color=...> + context)
+        public string MessageSnippet;   // Stripped key substring for runtime line-drift matching
+        public string CallExpression;
     }
 
     internal sealed class DebugFilterMethodNode
     {
-        public string Id;              // assetPath::methodName
+        public string Id;
         public string AssetPath;
+        public string FullFilePath;
         public string MethodName;
         public int DeclarationLine;
         public bool IsLikelyUnused;
@@ -37,45 +42,56 @@ namespace GameCore.DebugTools.Editor
         public int LogCount;
         public int WarnCount;
         public int ErrorCount;
+        public int AssertCount;
     }
 
     internal sealed class DebugFilterScriptNode
     {
         public string AssetPath;
+        public string FullFilePath;
         public string FileName;
         public string ScriptName;
         public readonly List<DebugFilterMethodNode> Methods = new(8);
         public int LogCount;
         public int WarnCount;
         public int ErrorCount;
-        public int TotalLogs => LogCount + WarnCount + ErrorCount;
+        public int AssertCount;
+        public int TotalLogs => LogCount + WarnCount + ErrorCount + AssertCount;
     }
 
     internal sealed class DebugFilterFolderNode
     {
-        public string FolderPath;      // e.g. Assets/Samples/Demo_MatchPuzzle
+        public string FolderPath;
         public string Name;
         public readonly SortedDictionary<string, DebugFilterFolderNode> SubFolders = new(StringComparer.OrdinalIgnoreCase);
         public readonly List<DebugFilterScriptNode> Scripts = new(8);
         public int LogCount;
         public int WarnCount;
         public int ErrorCount;
-        public int TotalLogs => LogCount + WarnCount + ErrorCount;
+        public int AssertCount;
+        public int TotalLogs => LogCount + WarnCount + ErrorCount + AssertCount;
     }
 
     internal sealed class DebugFilterScanResult
     {
-        public DebugFilterFolderNode Root = new() { FolderPath = "Assets", Name = "Assets" };
+        public DebugFilterFolderNode Root = new() { FolderPath = "Project", Name = "Project" };
         public readonly List<DebugFilterScriptNode> AllScripts = new(64);
         public readonly List<DebugFilterLogSite> AllLogs = new(256);
         public readonly HashSet<string> CustomWrapperTypeMethods = new(StringComparer.Ordinal);
         public int TotalScriptsWithLogs => AllScripts.Count;
+        public int TotalLogCount;
+        public int TotalWarnCount;
+        public int TotalErrorCount;
+        public int TotalAssertCount;
     }
 
     /// <summary>
-    /// Scans Assets/**/*.cs to build the exact Debug Filter 4-level hierarchy:
-    /// Folder -> Script.cs -> Method (active/total + unused warning) -> Exact Line: "Rich-text message".
-    /// Supports UnityEngine.Debug.Log*, Core.Log.*, and ANY custom wrapper method tagged with [DebugFilter].
+    /// PRO C# Source Scanner for Debug Filter:
+    /// - Full multi-line statement span detection (StartLine..EndLine) for safe viewing & Undoable deletion
+    /// - Supports Debug.Log / LogWarning / LogError / LogException / Assert / AssertFormat / LogAssertion,
+    ///   Core.Log.*, and ANY custom wrapper marked with [DebugFilter]
+    /// - Optional Local UPM Package scanning (Packages/com.gamecore.* alongside Assets/)
+    /// - Smart dead-method detection + drift-resistant signatures.
     /// </summary>
     internal static class DebugFilterScanner
     {
@@ -98,7 +114,7 @@ namespace GameCore.DebugTools.Editor
             RegexOptions.Compiled);
 
         private static readonly Regex s_BuiltInLogRegex = new(
-            @"(?:UnityEngine\.)?Debug\.(LogErrorFormat|LogError|LogException|LogAssertionFormat|LogAssertion|LogWarningFormat|LogWarning|LogFormat|Log)\s*\(",
+            @"(?:UnityEngine\.)?Debug\.(LogErrorFormat|LogError|LogException|LogAssertionFormat|LogAssertion|AssertFormat|Assert|LogWarningFormat|LogWarning|LogFormat|Log)\s*\(",
             RegexOptions.Compiled);
 
         private static readonly Regex s_CoreLogRegex = new(
@@ -109,78 +125,123 @@ namespace GameCore.DebugTools.Editor
             @"\[DebugFilter(?:\s*\(\s*(?:DebugFilterLogKind\.)?(\w+)\s*\))?\]",
             RegexOptions.Compiled);
 
+        private static readonly Regex s_RichTagStripRegex = new(@"<[^>]+>", RegexOptions.Compiled);
+
         private static readonly HashSet<string> s_NonMethodKeywords = new(StringComparer.Ordinal)
         {
             "if", "for", "foreach", "while", "switch", "catch", "using", "lock", "return", "new", "typeof", "sizeof", "nameof", "else"
         };
 
-        public static DebugFilterScanResult ScanProject(string rootDirectory = "Assets")
+        public static DebugFilterScanResult ScanProject(string rootDirectory = "Assets", bool includeLocalPackages = false)
         {
             var result = new DebugFilterScanResult();
-            if (string.IsNullOrEmpty(rootDirectory) || !Directory.Exists(rootDirectory))
-                return result;
+            var roots = new List<(string prefix, string dirPath)>();
 
-            var csFiles = Directory.GetFiles(rootDirectory, "*.cs", SearchOption.AllDirectories);
+            if (!string.IsNullOrEmpty(rootDirectory) && Directory.Exists(rootDirectory))
+                roots.Add(("Assets", Path.GetFullPath(rootDirectory)));
 
-            // Pass 1: Discover custom [DebugFilter] methods (via reflection + source fallback) and cache file contents
-            var customWrappers = DiscoverCustomDebugFilterMethods(csFiles, result.CustomWrapperTypeMethods);
-            Regex customRegex = BuildCustomWrapperRegex(customWrappers);
-
-            var fileTexts = new Dictionary<string, string>(csFiles.Length, StringComparer.OrdinalIgnoreCase);
-            var combinedCorpus = new StringBuilder(64 * 1024);
-
-            for (int i = 0; i < csFiles.Length; i++)
+            if (includeLocalPackages)
             {
-                string rawPath = csFiles[i];
-                string normPath = NormalizeAssetPath(rawPath, rootDirectory);
-                if (IsIgnoredScriptPath(normPath)) continue;
-
-                string text;
-                try { text = File.ReadAllText(rawPath); }
-                catch { continue; }
-
-                fileTexts[normPath] = text;
-                combinedCorpus.Append(text).Append('\n');
+                foreach (var pkg in DiscoverLocalFilePackages())
+                    roots.Add(($"Packages/{pkg.name}", pkg.resolvedPath));
             }
 
-            string allSourceText = combinedCorpus.ToString();
+            if (roots.Count == 0) return result;
 
-            // Pass 2: Parse each script into Method -> LogSite tree
-            foreach (var kv in fileTexts)
+            var allFileEntries = new List<(string assetPath, string fullPath)>(256);
+            for (int r = 0; r < roots.Count; r++)
             {
-                string assetPath = kv.Key;
-                string content = kv.Value;
-                var scriptNode = ScanSingleScript(assetPath, content, customWrappers, customRegex);
-                if (scriptNode == null || scriptNode.TotalLogs == 0)
-                    continue;
+                string prefix = roots[r].prefix;
+                string dir = roots[r].dirPath;
+                if (!Directory.Exists(dir)) continue;
 
-                // Dead-method check (lightweight project-wide reference count check)
-                for (int m = 0; m < scriptNode.Methods.Count; m++)
+                string[] files;
+                try { files = Directory.GetFiles(dir, "*.cs", SearchOption.AllDirectories); }
+                catch { continue; }
+
+                for (int i = 0; i < files.Length; i++)
                 {
-                    var method = scriptNode.Methods[m];
-                    method.IsLikelyUnused = IsMethodLikelyUnused(method, content, allSourceText);
+                    string full = Path.GetFullPath(files[i]);
+                    string rel = full.Substring(dir.Length).Replace('\\', '/').TrimStart('/');
+                    string assetPath = $"{prefix}/{rel}";
+                    if (IsIgnoredScriptPath(assetPath)) continue;
+                    allFileEntries.Add((assetPath, full));
                 }
+            }
+
+            // Pass 1: Discover custom [DebugFilter] methods & read source corpus
+            var customWrappers = DiscoverCustomDebugFilterMethods(allFileEntries, result.CustomWrapperTypeMethods);
+            Regex customRegex = BuildCustomWrapperRegex(customWrappers);
+
+            var fileContents = new List<(string assetPath, string fullPath, string content)>(allFileEntries.Count);
+            var corpus = new StringBuilder(128 * 1024);
+
+            for (int i = 0; i < allFileEntries.Count; i++)
+            {
+                string content;
+                try { content = File.ReadAllText(allFileEntries[i].fullPath); }
+                catch { continue; }
+
+                fileContents.Add((allFileEntries[i].assetPath, allFileEntries[i].fullPath, content));
+                corpus.Append(content).Append('\n');
+            }
+
+            string allSourceText = corpus.ToString();
+
+            // Pass 2: Parse each script into multi-line Method -> LogSite tree
+            for (int i = 0; i < fileContents.Count; i++)
+            {
+                var (assetPath, fullPath, content) = fileContents[i];
+                var scriptNode = ScanSingleScript(assetPath, fullPath, content, customWrappers, customRegex);
+                if (scriptNode == null || scriptNode.TotalLogs == 0) continue;
+
+                for (int m = 0; m < scriptNode.Methods.Count; m++)
+                    scriptNode.Methods[m].IsLikelyUnused = IsMethodLikelyUnused(scriptNode.Methods[m], content, allSourceText);
 
                 result.AllScripts.Add(scriptNode);
+                result.TotalLogCount += scriptNode.LogCount;
+                result.TotalWarnCount += scriptNode.WarnCount;
+                result.TotalErrorCount += scriptNode.ErrorCount;
+                result.TotalAssertCount += scriptNode.AssertCount;
+
                 for (int m = 0; m < scriptNode.Methods.Count; m++)
                     result.AllLogs.AddRange(scriptNode.Methods[m].Logs);
 
                 InsertIntoFolderTree(result.Root, scriptNode);
             }
 
-            // Sort scripts cleanly and aggregate folder counts bottom-up
             result.AllScripts.Sort((a, b) => string.Compare(a.AssetPath, b.AssetPath, StringComparison.OrdinalIgnoreCase));
             AggregateFolderCounts(result.Root);
             return result;
         }
 
+        private static List<(string name, string resolvedPath)> DiscoverLocalFilePackages()
+        {
+            var list = new List<(string, string)>();
+            try
+            {
+                var infos = UnityEditor.PackageManager.PackageInfo.GetAllRegisteredPackages();
+                for (int i = 0; i < infos.Length; i++)
+                {
+                    var p = infos[i];
+                    if (p == null) continue;
+                    if (p.source == PackageSource.Local || p.source == PackageSource.Embedded)
+                    {
+                        if (!string.IsNullOrEmpty(p.resolvedPath) && Directory.Exists(p.resolvedPath))
+                            list.Add((p.name, Path.GetFullPath(p.resolvedPath)));
+                    }
+                }
+            }
+            catch { /* ignore in headless contexts */ }
+            return list;
+        }
+
         private static Dictionary<string, DebugFilterLogKind> DiscoverCustomDebugFilterMethods(
-            string[] csFiles,
+            List<(string assetPath, string fullPath)> files,
             HashSet<string> typeMethodKeys)
         {
             var map = new Dictionary<string, DebugFilterLogKind>(StringComparer.Ordinal);
 
-            // 1. Reflection scan across loaded assemblies for [DebugFilter] attribute
             var assemblies = AppDomain.CurrentDomain.GetAssemblies();
             for (int a = 0; a < assemblies.Length; a++)
             {
@@ -213,17 +274,17 @@ namespace GameCore.DebugTools.Editor
                 }
             }
 
-            // 2. Source fallback scan (works in EditMode tests on temp directories without compiling!)
-            for (int i = 0; i < csFiles.Length; i++)
+            // Source fallback (works for uncompiled temp directories in unit tests too)
+            for (int i = 0; i < files.Count; i++)
             {
                 string text;
-                try { text = File.ReadAllText(csFiles[i]); }
+                try { text = File.ReadAllText(files[i].fullPath); }
                 catch { continue; }
                 if (!text.Contains("[DebugFilter")) continue;
 
                 string[] lines = text.Split('\n');
-                string curClass = Path.GetFileNameWithoutExtension(csFiles[i]);
-                DebugFilterLogKind? pendingAttrKind = null;
+                string curClass = Path.GetFileNameWithoutExtension(files[i].fullPath);
+                DebugFilterLogKind? pendingKind = null;
                 for (int l = 0; l < lines.Length; l++)
                 {
                     string line = lines[l];
@@ -233,14 +294,11 @@ namespace GameCore.DebugTools.Editor
                     var attrM = s_AttrDebugFilterRegex.Match(line);
                     if (attrM.Success)
                     {
-                        string kindStr = attrM.Groups[1].Value;
-                        pendingAttrKind = kindStr.Equals("Warning", StringComparison.OrdinalIgnoreCase)
-                            ? DebugFilterLogKind.Warning
-                            : (kindStr.Equals("Error", StringComparison.OrdinalIgnoreCase) ? DebugFilterLogKind.Error : DebugFilterLogKind.Log);
+                        pendingKind = ParseLogKind(attrM.Groups[1].Value);
                         continue;
                     }
 
-                    if (pendingAttrKind.HasValue)
+                    if (pendingKind.HasValue)
                     {
                         var methM = s_MethodDeclRegex.Match(line);
                         if (methM.Success)
@@ -249,20 +307,29 @@ namespace GameCore.DebugTools.Editor
                             if (!s_NonMethodKeywords.Contains(mName))
                             {
                                 string key = $"{curClass}.{mName}";
-                                if (!map.ContainsKey(key)) map[key] = pendingAttrKind.Value;
+                                if (!map.ContainsKey(key)) map[key] = pendingKind.Value;
                                 typeMethodKeys.Add(key);
                             }
-                            pendingAttrKind = null;
+                            pendingKind = null;
                         }
                         else if (line.Contains("{") || line.Contains(";"))
                         {
-                            pendingAttrKind = null;
+                            pendingKind = null;
                         }
                     }
                 }
             }
 
             return map;
+        }
+
+        private static DebugFilterLogKind ParseLogKind(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return DebugFilterLogKind.Log;
+            if (raw.Equals("Warning", StringComparison.OrdinalIgnoreCase)) return DebugFilterLogKind.Warning;
+            if (raw.Equals("Error", StringComparison.OrdinalIgnoreCase)) return DebugFilterLogKind.Error;
+            if (raw.Equals("Assert", StringComparison.OrdinalIgnoreCase)) return DebugFilterLogKind.Assert;
+            return DebugFilterLogKind.Log;
         }
 
         private static Regex BuildCustomWrapperRegex(Dictionary<string, DebugFilterLogKind> customWrappers)
@@ -276,12 +343,13 @@ namespace GameCore.DebugTools.Editor
 
         private static DebugFilterScriptNode ScanSingleScript(
             string assetPath,
+            string fullPath,
             string content,
             Dictionary<string, DebugFilterLogKind> customWrappers,
             Regex customRegex)
         {
-            // Fast skip if no log call could possibly exist
-            bool maybeHasLog = content.Contains("Debug.Log") || content.Contains("Core.Log") ||
+            bool maybeHasLog = content.Contains("Debug.Log") || content.Contains("Debug.Assert") ||
+                               content.Contains("Core.Log") ||
                                content.Contains(".Info(") || content.Contains(".Warn(") || content.Contains(".Error(") ||
                                (customRegex != null && customRegex.IsMatch(content));
             if (!maybeHasLog) return null;
@@ -290,6 +358,7 @@ namespace GameCore.DebugTools.Editor
             var scriptNode = new DebugFilterScriptNode
             {
                 AssetPath = assetPath,
+                FullFilePath = fullPath,
                 FileName = Path.GetFileName(assetPath),
                 ScriptName = Path.GetFileNameWithoutExtension(assetPath)
             };
@@ -307,7 +376,6 @@ namespace GameCore.DebugTools.Editor
                 string rawLine = lines[i];
                 string codeLine = StripCommentsFromLine(rawLine, ref inBlockComment);
 
-                // Detect method header before counting braces on this line
                 if (braceDepth <= 2 && !string.IsNullOrWhiteSpace(codeLine))
                 {
                     var mm = s_MethodDeclRegex.Match(codeLine);
@@ -323,10 +391,13 @@ namespace GameCore.DebugTools.Editor
                     }
                 }
 
-                // Detect log invocation on this line
                 if (!string.IsNullOrWhiteSpace(codeLine) && TryMatchLogCall(codeLine, customWrappers, customRegex, out string callExpr, out DebugFilterLogKind kind, out int openParenIdx))
                 {
-                    string preview = ExtractDisplayMessage(rawLine, openParenIdx);
+                    // Multi-line statement span extraction (handles Debug.Log(\n  "foo"\n); cleanly!)
+                    int endLineIdx = FindStatementEndLine(lines, i, openParenIdx, out string joinedArgs);
+                    string preview = FormatDisplayArgs(joinedArgs, rawLine);
+                    string snippet = BuildDriftSnippet(preview);
+
                     string mKey = $"{currentMethod}@{currentMethodLine}";
                     if (!methodsByKey.TryGetValue(mKey, out var methodNode))
                     {
@@ -334,6 +405,7 @@ namespace GameCore.DebugTools.Editor
                         {
                             Id = $"{assetPath}::{currentMethod}",
                             AssetPath = assetPath,
+                            FullFilePath = fullPath,
                             MethodName = currentMethod,
                             DeclarationLine = currentMethodLine
                         };
@@ -344,23 +416,46 @@ namespace GameCore.DebugTools.Editor
                     var site = new DebugFilterLogSite
                     {
                         Id = $"{assetPath}|{lineNum}",
+                        DriftSignature = $"{assetPath}::{currentMethod}::{snippet}",
                         AssetPath = assetPath,
+                        FullFilePath = fullPath,
                         ScriptName = scriptNode.ScriptName,
                         MethodName = currentMethod,
                         LineNumber = lineNum,
+                        EndLineNumber = endLineIdx + 1,
                         Kind = kind,
-                        RawCallText = rawLine.Trim(),
+                        RawCallText = BuildRawSpanText(lines, i, endLineIdx),
                         DisplayMessage = preview,
+                        MessageSnippet = snippet,
                         CallExpression = callExpr
                     };
 
                     methodNode.Logs.Add(site);
-                    if (kind == DebugFilterLogKind.Log) { methodNode.LogCount++; scriptNode.LogCount++; }
-                    else if (kind == DebugFilterLogKind.Warning) { methodNode.WarnCount++; scriptNode.WarnCount++; }
-                    else { methodNode.ErrorCount++; scriptNode.ErrorCount++; }
+                    switch (kind)
+                    {
+                        case DebugFilterLogKind.Log: methodNode.LogCount++; scriptNode.LogCount++; break;
+                        case DebugFilterLogKind.Warning: methodNode.WarnCount++; scriptNode.WarnCount++; break;
+                        case DebugFilterLogKind.Error: methodNode.ErrorCount++; scriptNode.ErrorCount++; break;
+                        case DebugFilterLogKind.Assert: methodNode.AssertCount++; scriptNode.AssertCount++; break;
+                    }
+
+                    // Advance brace depth across any skipped continuation lines
+                    for (int k = i; k <= endLineIdx; k++)
+                    {
+                        string kCode = k == i ? codeLine : StripCommentsFromLine(lines[k], ref inBlockComment);
+                        braceDepth += CountNetBraces(kCode);
+                    }
+                    i = endLineIdx;
+                    if (braceDepth < 0) braceDepth = 0;
+                    if (methodBraceDepth >= 0 && braceDepth <= methodBraceDepth && lines[endLineIdx].Contains("}"))
+                    {
+                        currentMethod = "(Class Scope)";
+                        currentMethodLine = endLineIdx + 1;
+                        methodBraceDepth = -1;
+                    }
+                    continue;
                 }
 
-                // Update brace depth outside string literals
                 braceDepth += CountNetBraces(codeLine);
                 if (braceDepth < 0) braceDepth = 0;
                 if (methodBraceDepth >= 0 && braceDepth <= methodBraceDepth && codeLine.Contains("}"))
@@ -372,6 +467,111 @@ namespace GameCore.DebugTools.Editor
             }
 
             return scriptNode;
+        }
+
+        private static int FindStatementEndLine(string[] lines, int startIdx, int approxOpenParen, out string argsText)
+        {
+            var sb = new StringBuilder(128);
+            int depth = 0;
+            bool started = false;
+            bool inStr = false;
+            bool inVerbatim = false;
+            int maxLine = Mathf.Min(lines.Length - 1, startIdx + 12);
+
+            for (int l = startIdx; l <= maxLine; l++)
+            {
+                string line = lines[l];
+                int startCol = l == startIdx ? Mathf.Max(0, line.IndexOf('(', Mathf.Min(approxOpenParen, Mathf.Max(0, line.Length - 1)))) : 0;
+                if (l == startIdx && startCol < 0) startCol = Mathf.Max(0, line.IndexOf('('));
+
+                for (int c = startCol; c < line.Length; c++)
+                {
+                    char ch = line[c];
+                    char prev = c > 0 ? line[c - 1] : '\0';
+                    char next = c + 1 < line.Length ? line[c + 1] : '\0';
+
+                    if (!inStr && ch == '/' && next == '/') break;
+
+                    if (ch == '"')
+                    {
+                        if (!inStr)
+                        {
+                            inStr = true;
+                            inVerbatim = prev == '@' || (prev == '$' && c > 1 && line[c - 2] == '@');
+                        }
+                        else if (inVerbatim && next == '"')
+                        {
+                            if (started) sb.Append("\"\"");
+                            c++;
+                            continue;
+                        }
+                        else if (inVerbatim || prev != '\\')
+                        {
+                            inStr = false;
+                            inVerbatim = false;
+                        }
+                    }
+
+                    if (!inStr)
+                    {
+                        if (ch == '(')
+                        {
+                            if (!started) { started = true; depth = 1; continue; }
+                            depth++;
+                        }
+                        else if (ch == ')' && started)
+                        {
+                            depth--;
+                            if (depth == 0)
+                            {
+                                argsText = sb.ToString().Trim();
+                                return l;
+                            }
+                        }
+                    }
+
+                    if (started) sb.Append(ch);
+                }
+                if (started && l < maxLine) sb.Append(' ');
+            }
+
+            argsText = sb.ToString().Trim();
+            return startIdx;
+        }
+
+        private static string FormatDisplayArgs(string joinedArgs, string fallbackLine)
+        {
+            if (string.IsNullOrWhiteSpace(joinedArgs)) return fallbackLine.Trim();
+            string clean = Regex.Replace(joinedArgs, @"\s+", " ").Trim();
+            if (clean.Length > 130) clean = clean.Substring(0, 127) + "...";
+            return clean;
+        }
+
+        private static string BuildDriftSnippet(string displayMsg)
+        {
+            if (string.IsNullOrEmpty(displayMsg)) return string.Empty;
+            string stripped = s_RichTagStripRegex.Replace(displayMsg, string.Empty);
+            // Extract first quoted literal substring if present
+            int q1 = stripped.IndexOf('"');
+            if (q1 >= 0)
+            {
+                int q2 = stripped.IndexOf('"', q1 + 1);
+                if (q2 > q1 + 1) stripped = stripped.Substring(q1 + 1, q2 - q1 - 1);
+            }
+            // Strip interpolated expressions {foo} so runtime formatted message still matches literal prefix!
+            int brace = stripped.IndexOf('{');
+            if (brace > 3) stripped = stripped.Substring(0, brace);
+            stripped = stripped.Trim();
+            return stripped.Length > 36 ? stripped.Substring(0, 36) : stripped;
+        }
+
+        private static string BuildRawSpanText(string[] lines, int startIdx, int endIdx)
+        {
+            if (startIdx == endIdx) return lines[startIdx].Trim();
+            var sb = new StringBuilder();
+            for (int i = startIdx; i <= endIdx; i++)
+                sb.AppendLine(lines[i].TrimEnd());
+            return sb.ToString().Trim();
         }
 
         private static bool TryMatchLogCall(
@@ -387,9 +587,10 @@ namespace GameCore.DebugTools.Editor
             {
                 string fn = m.Groups[1].Value;
                 callExpr = "Debug." + fn;
-                kind = fn.Contains("Warning")
-                    ? DebugFilterLogKind.Warning
-                    : (fn.Contains("Error") || fn.Contains("Exception") || fn.Contains("Assertion") ? DebugFilterLogKind.Error : DebugFilterLogKind.Log);
+                if (fn.Contains("Assert")) kind = DebugFilterLogKind.Assert;
+                else if (fn.Contains("Warning")) kind = DebugFilterLogKind.Warning;
+                else if (fn.Contains("Error") || fn.Contains("Exception")) kind = DebugFilterLogKind.Error;
+                else kind = DebugFilterLogKind.Log;
                 openParenIdx = m.Index + m.Length - 1;
                 return true;
             }
@@ -426,55 +627,23 @@ namespace GameCore.DebugTools.Editor
             return false;
         }
 
-        private static string ExtractDisplayMessage(string rawLine, int approxParenIdx)
-        {
-            int p = rawLine.IndexOf('(', Math.Max(0, Math.Min(approxParenIdx, rawLine.Length - 1)));
-            if (p < 0) p = rawLine.IndexOf('(');
-            if (p < 0 || p + 1 >= rawLine.Length) return rawLine.Trim();
-
-            int depth = 1;
-            bool inStr = false;
-            int end = rawLine.Length;
-            for (int i = p + 1; i < rawLine.Length; i++)
-            {
-                char c = rawLine[i];
-                if (c == '"' && (i == 0 || rawLine[i - 1] != '\\')) inStr = !inStr;
-                if (!inStr)
-                {
-                    if (c == '(') depth++;
-                    else if (c == ')')
-                    {
-                        depth--;
-                        if (depth == 0) { end = i; break; }
-                    }
-                }
-            }
-
-            string arg = rawLine.Substring(p + 1, end - p - 1).Trim();
-            if (arg.Length > 120) arg = arg.Substring(0, 117) + "...";
-            return string.IsNullOrEmpty(arg) ? rawLine.Trim() : arg;
-        }
-
         private static bool IsMethodLikelyUnused(DebugFilterMethodNode method, string ownerContent, string allSourceText)
         {
             string name = method.MethodName;
             if (string.IsNullOrEmpty(name) || name.StartsWith("(", StringComparison.Ordinal)) return false;
             if (s_UnityLifecycleMethods.Contains(name)) return false;
 
-            // Check declaration context for attributes or override/virtual/public API
             string[] lines = ownerContent.Replace("\r\n", "\n").Split('\n');
             int declIdx = Mathf.Clamp(method.DeclarationLine - 1, 0, lines.Length - 1);
             string declLine = lines[declIdx];
             if (declLine.Contains("override ") || declLine.Contains("virtual ") || declLine.Contains("public static "))
                 return false;
 
-            // Check 2 lines above declaration for attributes ([Test], [MenuItem], [DebugCommand], [RuntimeInitializeOnLoadMethod], etc.)
             for (int k = Mathf.Max(0, declIdx - 3); k <= declIdx; k++)
             {
                 if (lines[k].Contains("[")) return false;
             }
 
-            // Count whole-word occurrences across project; declaration itself = 1
             int count = 0;
             int idx = 0;
             while (count < 2 && (idx = allSourceText.IndexOf(name, idx, StringComparison.Ordinal)) >= 0)
@@ -537,22 +706,12 @@ namespace GameCore.DebugTools.Editor
             return net;
         }
 
-        private static string NormalizeAssetPath(string fullPath, string rootDirectory)
-        {
-            string norm = fullPath.Replace('\\', '/');
-            int idx = norm.IndexOf("Assets/", StringComparison.OrdinalIgnoreCase);
-            if (idx >= 0) return norm.Substring(idx);
-            string rootNorm = rootDirectory.Replace('\\', '/').TrimEnd('/');
-            if (norm.StartsWith(rootNorm, StringComparison.OrdinalIgnoreCase))
-                return "Assets" + norm.Substring(rootNorm.Length);
-            return norm;
-        }
-
         private static bool IsIgnoredScriptPath(string normPath)
         {
             return normPath.Contains("/Obfuz/") ||
                    normPath.Contains("GeneratedEncryptionVirtualMachine") ||
-                   normPath.Contains("/Plugins/");
+                   normPath.Contains("/Plugins/") ||
+                   normPath.Contains("/Editor/DebugFilter/");
         }
 
         private static void InsertIntoFolderTree(DebugFilterFolderNode root, DebugFilterScriptNode script)
@@ -561,11 +720,10 @@ namespace GameCore.DebugTools.Editor
             string[] parts = dir.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
 
             var cur = root;
-            string acc = "Assets";
+            string acc = string.Empty;
             for (int i = 0; i < parts.Length; i++)
             {
-                if (i == 0 && parts[0].Equals("Assets", StringComparison.OrdinalIgnoreCase)) continue;
-                acc = acc + "/" + parts[i];
+                acc = string.IsNullOrEmpty(acc) ? parts[i] : $"{acc}/{parts[i]}";
                 if (!cur.SubFolders.TryGetValue(parts[i], out var next))
                 {
                     next = new DebugFilterFolderNode { FolderPath = acc, Name = parts[i] };
@@ -578,13 +736,14 @@ namespace GameCore.DebugTools.Editor
 
         private static void AggregateFolderCounts(DebugFilterFolderNode folder)
         {
-            int l = 0, w = 0, e = 0;
-            folder.Scripts.Sort((a, b) => string.Compare(a.ScriptName, b.ScriptName, StringComparison.OrdinalIgnoreCase));
+            int l = 0, w = 0, e = 0, a = 0;
+            folder.Scripts.Sort((x, y) => string.Compare(x.ScriptName, y.ScriptName, StringComparison.OrdinalIgnoreCase));
             for (int i = 0; i < folder.Scripts.Count; i++)
             {
                 l += folder.Scripts[i].LogCount;
                 w += folder.Scripts[i].WarnCount;
                 e += folder.Scripts[i].ErrorCount;
+                a += folder.Scripts[i].AssertCount;
             }
             foreach (var sub in folder.SubFolders.Values)
             {
@@ -592,10 +751,12 @@ namespace GameCore.DebugTools.Editor
                 l += sub.LogCount;
                 w += sub.WarnCount;
                 e += sub.ErrorCount;
+                a += sub.AssertCount;
             }
             folder.LogCount = l;
             folder.WarnCount = w;
             folder.ErrorCount = e;
+            folder.AssertCount = a;
         }
     }
 }

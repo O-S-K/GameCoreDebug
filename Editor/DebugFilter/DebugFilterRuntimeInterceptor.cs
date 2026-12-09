@@ -1,7 +1,6 @@
 #if UNITY_EDITOR
 using System;
 using System.Diagnostics;
-using System.Reflection;
 using UnityEditor;
 using UnityEngine;
 
@@ -9,10 +8,11 @@ namespace GameCore.DebugTools.Editor
 {
     /// <summary>
     /// Zero-Recompile Editor Log Interceptor for Debug Filter:
-    /// Wraps UnityEngine.Debug.unityLogger.logHandler so unchecking any Folder / Script / Method / Line
-    /// inside the Debug Filter Window IMMEDIATELY hides those logs from Unity Console (EditMode & PlayMode)
-    /// without commenting out C# files, dirtying Git, or waiting for domain reload!
-    /// Fast-path: zero StackTrace allocation when no checkboxes are muted.
+    /// - Wraps UnityEngine.Debug.unityLogger.logHandler (covers Debug.Log/Warning/Error/Assert AND Core.Log.*)
+    /// - Suppresses muted lines/methods/scripts/folders INSTANTLY without editing C# files or recompiling
+    /// - Line-drift tolerant: matches exact (file|line) OR fallback (file::method::snippet)
+    /// - Tracks Live PlayMode Hit Counts (e.g. ×482) so you instantly spot log spam in Update()!
+    /// Fast-path: zero StackTrace allocation when nothing is muted and not in PlayMode hit tracking.
     /// </summary>
     [InitializeOnLoad]
     internal sealed class DebugFilterRuntimeInterceptor : ILogHandler
@@ -23,13 +23,15 @@ namespace GameCore.DebugTools.Editor
         static DebugFilterRuntimeInterceptor()
         {
             Install();
+            EditorApplication.playModeStateChanged += state =>
+            {
+                if (state == PlayModeStateChange.EnteredPlayMode)
+                    DebugFilterState.Instance.ClearHitCounts();
+            };
         }
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
-        private static void EnsureInstalledOnPlay()
-        {
-            Install();
-        }
+        private static void EnsureInstalledOnPlay() => Install();
 
         public static void Install()
         {
@@ -44,18 +46,28 @@ namespace GameCore.DebugTools.Editor
             UnityEngine.Debug.unityLogger.logHandler = s_Active;
         }
 
-        private DebugFilterRuntimeInterceptor(ILogHandler inner)
-        {
-            _inner = inner;
-        }
+        private DebugFilterRuntimeInterceptor(ILogHandler inner) => _inner = inner;
 
         public void LogFormat(LogType logType, UnityEngine.Object context, string format, params object[] args)
         {
             if (_inner == null) return;
 
             var state = DebugFilterState.Instance;
-            if (state != null && state.HasAnyMutedRule && ShouldSuppressCurrentCaller(state))
-                return;
+            bool trackHits = state != null && state.ShowLiveHitCounts && Application.isPlaying;
+            bool checkMute = state != null && state.HasAnyMutedRule;
+
+            if (trackHits || checkMute)
+            {
+                string msg = null;
+                if (checkMute)
+                {
+                    try { msg = (args != null && args.Length > 0) ? string.Format(format, args) : format; }
+                    catch { msg = format; }
+                }
+
+                if (InspectCaller(state, trackHits, checkMute, msg))
+                    return;
+            }
 
             _inner.LogFormat(logType, context, format, args);
         }
@@ -65,13 +77,16 @@ namespace GameCore.DebugTools.Editor
             if (_inner == null) return;
 
             var state = DebugFilterState.Instance;
-            if (state != null && state.HasAnyMutedRule && ShouldSuppressCurrentCaller(state))
+            bool trackHits = state != null && state.ShowLiveHitCounts && Application.isPlaying;
+            bool checkMute = state != null && state.HasAnyMutedRule;
+
+            if ((trackHits || checkMute) && InspectCaller(state, trackHits, checkMute, exception?.Message))
                 return;
 
             _inner.LogException(exception, context);
         }
 
-        private static bool ShouldSuppressCurrentCaller(DebugFilterState state)
+        private static bool InspectCaller(DebugFilterState state, bool trackHits, bool checkMute, string formattedMessage)
         {
             var trace = new StackTrace(skipFrames: 2, fNeedFileInfo: true);
             int count = trace.FrameCount;
@@ -87,7 +102,6 @@ namespace GameCore.DebugTools.Editor
                 string ns = declaring.Namespace ?? string.Empty;
                 string typeName = declaring.Name;
 
-                // Skip Unity logging internals, our interceptor, GameCore LogService, and [DebugFilter] wrappers
                 if (declaring == typeof(DebugFilterRuntimeInterceptor) ||
                     typeName == "Debug" ||
                     typeName == "Logger" ||
@@ -103,8 +117,13 @@ namespace GameCore.DebugTools.Editor
                 if (string.IsNullOrEmpty(file) || line <= 0)
                     continue;
 
-                string normPath = DebugFilterState.NormalizeAssetPath(file);
-                return state.ShouldSuppress(normPath, line);
+                if (trackHits)
+                    state.RecordHit(file, line);
+
+                if (checkMute && state.ShouldSuppress(file, line, method.Name, formattedMessage))
+                    return true;
+
+                return false;
             }
 
             return false;
