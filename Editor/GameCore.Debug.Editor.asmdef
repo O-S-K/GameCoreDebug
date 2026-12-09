@@ -3,6 +3,7 @@
   "rootNamespace": "GameCore.DebugTools.Editor",
   "references": [
     "GameCore.Core",
+    "GameCore.Editor",
     "GameCore.Debug"
   ],
   "includePlatforms": [

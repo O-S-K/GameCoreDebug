@@ -143,6 +143,10 @@ namespace GameCore.DebugTools
                 }
             }
 
+            sb.AppendLine("\n=== Core.Performance ===");
+            if (Core.TryGet<IPerformanceService>(out var perf))
+                sb.AppendLine($"  ActiveTier={perf.ActiveTier} (Detected={perf.DetectedTier}) | TargetFPS={perf.TargetFrameRate} | RenderScale={perf.RenderScale:0.00} | Guard={perf.AdaptiveGuardEnabled}");
+
             sb.AppendLine("\n=== Core.Storage Keys ===");
             if (Core.TryGet<IStorageService>(out var storage))
             {
@@ -155,6 +159,14 @@ namespace GameCore.DebugTools
             }
 
             return sb.ToString();
+        }
+
+        public static UniTask<WebhookSendResult> SendToWebhookAsync(
+            string reportDir,
+            DebugWebhookConfigSO config = null,
+            string note = null)
+        {
+            return DebugWebhookSink.SendReportDirectoryAsync(reportDir, config, note);
         }
     }
 }
