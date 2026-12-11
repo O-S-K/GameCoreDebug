@@ -17,23 +17,26 @@ namespace GameCore.DebugTools
     }
 
     /// <summary>
-    /// yasirkula-style Draggable Floating Bubble that snaps smoothly to left/right screen edges,
-    /// remembers its position via PlayerPrefs, shows live FPS dot + [I | W | E] pills,
-    /// flashes red on new Exceptions, and cleanly distinguishes Drag (>10px) vs Tap!
+    /// Compact draggable Floating Debug Pill (~58x24px, expands to ~86x24px only on Warnings/Errors):
+    /// - Snaps smoothly to left/right screen edges and stores normalized edge+Y ratio (safe across Portrait &lt;-&gt; Landscape!)
+    /// - Tracks live Canvas rect size so it can NEVER drift outside the Canvas or SafeArea on resize/orientation change.
     /// </summary>
     internal sealed class DebugFloatingBubble : MonoBehaviour, IPointerDownHandler, IBeginDragHandler, IDragHandler, IEndDragHandler, IPointerClickHandler
     {
-        private const string PrefX = "GameCore.Debug.BubbleX";
-        private const string PrefY = "GameCore.Debug.BubbleY";
+        private const string PrefSide = "GameCore.Debug.BubbleSideV2";
+        private const string PrefNormY = "GameCore.Debug.BubbleNormYV2";
+        private const float CompactWidth = 58f;
+        private const float AlertWidth = 88f;
+        private const float BubbleHeight = 24f;
+        private const float EdgeMargin = 6f;
 
         private RectTransform _rect;
         private RectTransform _canvasRect;
         private Image _bgImage;
         private Image _fpsDot;
         private Text _fpsText;
-        private Text _logText;
-        private Text _warnText;
-        private Text _errText;
+        private GameObject _alertRoot;
+        private Text _alertText;
         private Action _onTap;
 
         private bool _dragging;
@@ -41,20 +44,22 @@ namespace GameCore.DebugTools
         private bool _snapping;
         private Vector2 _snapTarget;
         private float _flashUntil;
+        private int _savedSide = 1; // +1 right, -1 left
+        private float _savedAnchorY = 0.86f; // 0..1 normalized Y (0.86 = upper edge, inside safe area)
+        private bool _hasAlertBadge;
 
         public static DebugFloatingBubble Create(RectTransform canvasRect, Action onTap)
         {
             var root = CreateRect("FloatingBubble", canvasRect);
-            root.anchorMin = new Vector2(0.5f, 0.5f);
-            root.anchorMax = new Vector2(0.5f, 0.5f);
             root.pivot = new Vector2(0.5f, 0.5f);
-            root.sizeDelta = new Vector2(158f, 28f);
+            root.sizeDelta = new Vector2(CompactWidth, BubbleHeight);
 
-            var bg = AddRoundedImage(root, PanelColor, DebugSkin.Active.Rounded4, raycastTarget: true);
+            var bgColor = new Color(PanelColor.r, PanelColor.g, PanelColor.b, 0.88f);
+            var bg = AddRoundedImage(root, bgColor, DebugSkin.Active.Rounded4, raycastTarget: true);
             AddBorderOverlay(root, BorderColor);
             var hlg = root.gameObject.AddComponent<HorizontalLayoutGroup>();
-            hlg.padding = new RectOffset(8, 8, 2, 2);
-            hlg.spacing = 6f;
+            hlg.padding = new RectOffset(7, 7, 2, 2);
+            hlg.spacing = 4f;
             hlg.childAlignment = TextAnchor.MiddleCenter;
             hlg.childControlHeight = true;
             hlg.childControlWidth = true;
@@ -63,22 +68,28 @@ namespace GameCore.DebugTools
 
             var dotRect = CreateRect("FpsDot", root);
             var dotLe = dotRect.gameObject.AddComponent<LayoutElement>();
-            dotLe.minWidth = 8f; dotLe.preferredWidth = 8f; dotLe.minHeight = 8f; dotLe.preferredHeight = 8f;
+            dotLe.minWidth = 7f; dotLe.preferredWidth = 7f; dotLe.minHeight = 7f; dotLe.preferredHeight = 7f;
             var dotImg = AddRoundedImage(dotRect, SuccessColor, DebugSkin.Active.Circle, raycastTarget: false);
 
             var fpsTxt = CreateText("Fps", root, "60", 11, FontStyle.Bold, TextColor);
-            fpsTxt.alignment = TextAnchor.MiddleLeft;
+            fpsTxt.alignment = TextAnchor.MiddleCenter;
             fpsTxt.resizeTextForBestFit = false;
+            fpsTxt.horizontalOverflow = HorizontalWrapMode.Overflow;
             SetFixedWidth(fpsTxt.gameObject, 28f);
 
-            var sep = CreateRect("Sep", root);
-            SetFixedWidth(sep.gameObject, 1f);
-            SetFixedHeight(sep.gameObject, 14f);
-            AddFlatImage(sep, BorderColor, raycastTarget: false);
-
-            CreateCounterLabel(root, "I:0", MutedTextColor, out Text logTxt);
-            CreateCounterLabel(root, "W:0", MutedTextColor, out Text warnTxt);
-            CreateCounterLabel(root, "E:0", MutedTextColor, out Text errTxt);
+            var alertRect = CreateRect("AlertBadge", root);
+            SetFixedWidth(alertRect.gameObject, 28f);
+            SetFixedHeight(alertRect.gameObject, 18f);
+            var alertTxt = CreateText("AlertTxt", alertRect, "", 10, FontStyle.Bold, DangerColor);
+            alertTxt.alignment = TextAnchor.MiddleCenter;
+            alertTxt.resizeTextForBestFit = false;
+            alertTxt.horizontalOverflow = HorizontalWrapMode.Overflow;
+            var alertTxtRt = alertTxt.rectTransform;
+            alertTxtRt.anchorMin = Vector2.zero;
+            alertTxtRt.anchorMax = Vector2.one;
+            alertTxtRt.offsetMin = Vector2.zero;
+            alertTxtRt.offsetMax = Vector2.zero;
+            alertRect.gameObject.SetActive(false);
 
             var bubble = root.gameObject.AddComponent<DebugFloatingBubble>();
             bubble._rect = root;
@@ -86,22 +97,12 @@ namespace GameCore.DebugTools
             bubble._bgImage = bg;
             bubble._fpsDot = dotImg;
             bubble._fpsText = fpsTxt;
-            bubble._logText = logTxt;
-            bubble._warnText = warnTxt;
-            bubble._errText = errTxt;
+            bubble._alertRoot = alertRect.gameObject;
+            bubble._alertText = alertTxt;
             bubble._onTap = onTap;
-            bubble.RestoreSavedPosition();
+            bubble.LoadNormalizedPrefs();
+            bubble.ApplyDockedAnchor();
             return bubble;
-        }
-
-        private static void CreateCounterLabel(RectTransform parent, string text, Color color, out Text label)
-        {
-            label = CreateText("Cnt", parent, text, 10, FontStyle.Bold, color);
-            label.alignment = TextAnchor.MiddleCenter;
-            label.resizeTextForBestFit = false;
-            label.horizontalOverflow = HorizontalWrapMode.Overflow;
-            SetFixedWidth(label.gameObject, 28f);
-            SetFixedHeight(label.gameObject, 20f);
         }
 
         public void UpdateMetrics(float fps, int logs, int warns, int errs, bool newErrorOccurred)
@@ -110,20 +111,30 @@ namespace GameCore.DebugTools
             if (_fpsDot != null)
                 _fpsDot.color = fps >= 55f ? SuccessColor : (fps >= 30f ? WarningColor : DangerColor);
 
-            if (_logText != null)
+            bool showAlert = errs > 0 || warns > 0;
+            if (_alertRoot != null && _alertText != null)
             {
-                _logText.text = logs > 999 ? "999" : $"I:{logs}";
-                _logText.color = logs > 0 ? TextColor : MutedTextColor;
+                if (_alertRoot.activeSelf != showAlert)
+                    _alertRoot.SetActive(showAlert);
+
+                if (errs > 0)
+                {
+                    _alertText.text = errs > 99 ? "!99" : $"!{errs}";
+                    _alertText.color = DangerColor;
+                }
+                else if (warns > 0)
+                {
+                    _alertText.text = warns > 99 ? "▲99" : $"▲{warns}";
+                    _alertText.color = WarningColor;
+                }
             }
-            if (_warnText != null)
+
+            if (showAlert != _hasAlertBadge)
             {
-                _warnText.text = warns > 999 ? "999" : $"W:{warns}";
-                _warnText.color = warns > 0 ? WarningColor : MutedTextColor;
-            }
-            if (_errText != null)
-            {
-                _errText.text = errs > 999 ? "999" : $"E:{errs}";
-                _errText.color = errs > 0 ? DangerColor : MutedTextColor;
+                _hasAlertBadge = showAlert;
+                _rect.sizeDelta = new Vector2(showAlert ? AlertWidth : CompactWidth, BubbleHeight);
+                if (!_dragging && !_snapping)
+                    ApplyDockedAnchor();
             }
 
             if (newErrorOccurred)
@@ -137,21 +148,22 @@ namespace GameCore.DebugTools
                 _rect.anchoredPosition = Vector2.Lerp(_rect.anchoredPosition, _snapTarget, Mathf.Clamp01(Time.unscaledDeltaTime * 14f));
                 if (Vector2.SqrMagnitude(_rect.anchoredPosition - _snapTarget) < 1f)
                 {
-                    _rect.anchoredPosition = _snapTarget;
                     _snapping = false;
+                    ApplyDockedAnchor();
                 }
             }
 
             if (_bgImage != null)
             {
+                var baseCol = new Color(PanelColor.r, PanelColor.g, PanelColor.b, 0.88f);
                 if (Time.unscaledTime < _flashUntil)
                 {
                     float pulse = 0.5f + 0.5f * Mathf.Sin(Time.unscaledTime * 16f);
-                    _bgImage.color = Color.Lerp(PanelColor, DangerColor, pulse * 0.65f);
+                    _bgImage.color = Color.Lerp(baseCol, DangerColor, pulse * 0.65f);
                 }
                 else
                 {
-                    _bgImage.color = PanelColor;
+                    _bgImage.color = baseCol;
                 }
             }
         }
@@ -159,6 +171,7 @@ namespace GameCore.DebugTools
         public void OnPointerDown(PointerEventData eventData)
         {
             _snapping = false;
+            ConvertToCenterAnchorPreservingPosition();
             if (RectTransformUtility.ScreenPointToLocalPointInRectangle(_canvasRect, eventData.position, eventData.pressEventCamera, out Vector2 local))
                 _dragOffset = _rect.anchoredPosition - local;
         }
@@ -187,43 +200,72 @@ namespace GameCore.DebugTools
             _onTap?.Invoke();
         }
 
-        private void SnapToNearestEdge()
+        private void ConvertToCenterAnchorPreservingPosition()
         {
-            if (_canvasRect == null) return;
-            float halfW = _canvasRect.rect.width * 0.5f;
-            float halfBubble = _rect.rect.width * 0.5f + 8f;
-            float targetX = _rect.anchoredPosition.x >= 0f ? (halfW - halfBubble) : (-halfW + halfBubble);
-            _snapTarget = ClampToCanvas(new Vector2(targetX, _rect.anchoredPosition.y));
-            _snapping = true;
-            PlayerPrefs.SetFloat(PrefX, _snapTarget.x);
-            PlayerPrefs.SetFloat(PrefY, _snapTarget.y);
+            if (_rect == null || _canvasRect == null) return;
+            Vector2 localPos = _canvasRect.InverseTransformPoint(_rect.position);
+            _rect.anchorMin = new Vector2(0.5f, 0.5f);
+            _rect.anchorMax = new Vector2(0.5f, 0.5f);
+            _rect.anchoredPosition = localPos;
         }
 
-        private void RestoreSavedPosition()
+        private void SnapToNearestEdge()
         {
-            if (PlayerPrefs.HasKey(PrefX) && PlayerPrefs.HasKey(PrefY))
-            {
-                _rect.anchoredPosition = new Vector2(PlayerPrefs.GetFloat(PrefX), PlayerPrefs.GetFloat(PrefY));
-            }
-            else
-            {
-                // Default top-right
-                _rect.anchoredPosition = new Vector2(180f, 380f);
-            }
+            if (_canvasRect == null || _canvasRect.rect.width <= 1f) return;
+            GetBounds(out float maxX, out float maxY);
+
+            _savedSide = _rect.anchoredPosition.x >= 0f ? 1 : -1;
+            float normCenteredY = maxY > 1f ? Mathf.Clamp(_rect.anchoredPosition.y / maxY, -1f, 1f) : 0.72f;
+            _savedAnchorY = Mathf.Clamp(0.5f + normCenteredY * 0.44f, 0.06f, 0.94f);
+            _snapTarget = new Vector2(_savedSide * maxX, _rect.anchoredPosition.y);
+            _snapTarget.y = Mathf.Clamp(_snapTarget.y, -maxY, maxY);
+            _snapping = true;
+
+            PlayerPrefs.SetInt(PrefSide, _savedSide);
+            PlayerPrefs.SetFloat(PrefNormY, _savedAnchorY);
+        }
+
+        private void LoadNormalizedPrefs()
+        {
+            _savedSide = PlayerPrefs.HasKey(PrefSide) ? (PlayerPrefs.GetInt(PrefSide, 1) >= 0 ? 1 : -1) : 1;
+            _savedAnchorY = PlayerPrefs.HasKey(PrefNormY) ? Mathf.Clamp(PlayerPrefs.GetFloat(PrefNormY, 0.86f), 0.06f, 0.94f) : 0.86f;
+        }
+
+        /// <summary>
+        /// Anchors the bubble directly to the left (0) or right (1) Canvas edge with a small pixel inset.
+        /// Guarantees it can NEVER fall outside the Canvas regardless of CanvasScaler timing, Portrait/Landscape switch, or resize!
+        /// </summary>
+        private void ApplyDockedAnchor()
+        {
+            if (_rect == null) return;
+            float anchorX = _savedSide > 0 ? 1f : 0f;
+            float bw = _rect.sizeDelta.x > 0f ? _rect.sizeDelta.x : CompactWidth;
+            float insetX = _savedSide > 0 ? -(bw * 0.5f + EdgeMargin) : (bw * 0.5f + EdgeMargin);
+
+            _rect.anchorMin = new Vector2(anchorX, _savedAnchorY);
+            _rect.anchorMax = new Vector2(anchorX, _savedAnchorY);
+            _rect.anchoredPosition = new Vector2(insetX, 0f);
         }
 
         public void ReclampToCanvas()
         {
-            if (_rect == null || _canvasRect == null) return;
-            _rect.anchoredPosition = ClampToCanvas(_rect.anchoredPosition);
+            if (!_dragging && !_snapping)
+                ApplyDockedAnchor();
+        }
+
+        private void GetBounds(out float maxX, out float maxY)
+        {
+            float bw = _rect.sizeDelta.x > 0f ? _rect.sizeDelta.x : CompactWidth;
+            float bh = _rect.sizeDelta.y > 0f ? _rect.sizeDelta.y : BubbleHeight;
+            maxX = Mathf.Max(0f, _canvasRect.rect.width * 0.5f - bw * 0.5f - EdgeMargin);
+            maxY = Mathf.Max(0f, _canvasRect.rect.height * 0.5f - bh * 0.5f - 14f);
         }
 
         private Vector2 ClampToCanvas(Vector2 pos)
         {
-            if (_canvasRect == null) return pos;
-            float halfW = Mathf.Max(100f, _canvasRect.rect.width * 0.5f - _rect.rect.width * 0.5f - 6f);
-            float halfH = Mathf.Max(100f, _canvasRect.rect.height * 0.5f - _rect.rect.height * 0.5f - 14f);
-            return new Vector2(Mathf.Clamp(pos.x, -halfW, halfW), Mathf.Clamp(pos.y, -halfH, halfH));
+            if (_canvasRect == null || _canvasRect.rect.width <= 1f) return pos;
+            GetBounds(out float maxX, out float maxY);
+            return new Vector2(Mathf.Clamp(pos.x, -maxX, maxX), Mathf.Clamp(pos.y, -maxY, maxY));
         }
     }
 
