@@ -40,12 +40,14 @@ namespace GameCore.DebugTools
         private ProfilerRecorder _meshMemRec;
 
         private bool _started;
+        private bool _detailedEnabled;
         private bool _disposed;
         private int _frameCounter;
         private float _sampleElapsed;
         private float _fpsSum;
         private int _fpsSamplesCount;
 
+        public bool DetailedProfilingEnabled => _detailedEnabled;
         public bool GraphPaused { get; set; }
         public float Fps { get; private set; } = 60f;
         public float FpsMin { get; private set; } = 999f;
@@ -87,7 +89,27 @@ namespace GameCore.DebugTools
                 FpsHistory[i] = 60f;
                 FrameMsHistory[i] = 16.6f;
             }
-            StartRecorders();
+            // Lazy-start: do NOT start 9 heavy ProfilerRecorders until Debug panel / System tab is opened!
+        }
+
+        /// <summary>
+        /// Toggles the 9 Unity ProfilerRecorders &amp; memory/graph sampling.
+        /// OFF while panel is closed (pure FPS counter = ~0 overhead on mobile);
+        /// ON when panel is open or when capturing a Bug Report.
+        /// </summary>
+        public void SetDetailedProfilingEnabled(bool enabled)
+        {
+            if (_disposed || _detailedEnabled == enabled) return;
+            _detailedEnabled = enabled;
+
+            if (enabled)
+            {
+                StartRecorders();
+            }
+            else
+            {
+                StopRecorders();
+            }
         }
 
         private void StartRecorders()
@@ -103,6 +125,27 @@ namespace GameCore.DebugTools
             _gcAllocRec = TryStart(ProfilerCategory.Memory, "GC Allocated In Frame");
             _texMemRec = TryStart(ProfilerCategory.Memory, "Texture Memory");
             _meshMemRec = TryStart(ProfilerCategory.Memory, "Mesh Memory");
+        }
+
+        private void StopRecorders()
+        {
+            if (!_started) return;
+            _started = false;
+            DisposeRecorder(ref _drawCallsRec);
+            DisposeRecorder(ref _setPassRec);
+            DisposeRecorder(ref _batchesRec);
+            DisposeRecorder(ref _trianglesRec);
+            DisposeRecorder(ref _verticesRec);
+            DisposeRecorder(ref _mainThreadRec);
+            DisposeRecorder(ref _gcAllocRec);
+            DisposeRecorder(ref _texMemRec);
+            DisposeRecorder(ref _meshMemRec);
+        }
+
+        private static void DisposeRecorder(ref ProfilerRecorder rec)
+        {
+            if (rec.Valid) rec.Dispose();
+            rec = default;
         }
 
         private static ProfilerRecorder TryStart(ProfilerCategory cat, string stat)
@@ -125,37 +168,40 @@ namespace GameCore.DebugTools
             _fpsSum += Fps;
             _fpsSamplesCount++;
 
-            MonoUsedMb = Profiler.GetMonoUsedSizeLong() / (1024f * 1024f);
-            MonoHeapMb = Profiler.GetMonoHeapSizeLong() / (1024f * 1024f);
-            AllocatedMb = Profiler.GetTotalAllocatedMemoryLong() / (1024f * 1024f);
-            ReservedMb = Profiler.GetTotalReservedMemoryLong() / (1024f * 1024f);
-
-            DrawCalls = _drawCallsRec.Valid ? _drawCallsRec.LastValue : 0L;
-            SetPassCalls = _setPassRec.Valid ? _setPassRec.LastValue : 0L;
-            Batches = _batchesRec.Valid ? _batchesRec.LastValue : 0L;
-            Triangles = _trianglesRec.Valid ? _trianglesRec.LastValue : 0L;
-            Vertices = _verticesRec.Valid ? _verticesRec.LastValue : 0L;
-            MainThreadMs = _mainThreadRec.Valid ? _mainThreadRec.LastValue * 1e-6f : FrameMs;
-            GcAllocBytes = _gcAllocRec.Valid ? _gcAllocRec.LastValue : 0L;
-            TextureMb = _texMemRec.Valid ? _texMemRec.LastValue / (1024f * 1024f) : 0f;
-            MeshMb = _meshMemRec.Valid ? _meshMemRec.LastValue / (1024f * 1024f) : 0f;
-            GcGen0 = GC.CollectionCount(0);
-            GcGen1 = GC.CollectionCount(1);
-            GcGen2 = GC.CollectionCount(2);
-
-            if (!GraphPaused)
+            if (_detailedEnabled)
             {
-                bool isSpike = Fps < 30f || GcAllocBytes > 50 * 1024;
-                Push(FpsHistory, Mathf.Clamp(Fps, 1f, 240f));
-                Push(FrameMsHistory, Mathf.Clamp(FrameMs, 0.5f, 200f));
-                Push(MemoryMbHistory, AllocatedMb);
-                Push(DrawCallsHistory, DrawCalls);
-                PushBool(SpikeMarkers, isSpike);
-            }
+                MonoUsedMb = Profiler.GetMonoUsedSizeLong() / (1024f * 1024f);
+                MonoHeapMb = Profiler.GetMonoHeapSizeLong() / (1024f * 1024f);
+                AllocatedMb = Profiler.GetTotalAllocatedMemoryLong() / (1024f * 1024f);
+                ReservedMb = Profiler.GetTotalReservedMemoryLong() / (1024f * 1024f);
 
-            Array.Copy(FpsHistory, _fpsSortScratch, HistoryLength);
-            Array.Sort(_fpsSortScratch);
-            FpsOnePercentLow = _fpsSortScratch[0];
+                DrawCalls = _drawCallsRec.Valid ? _drawCallsRec.LastValue : 0L;
+                SetPassCalls = _setPassRec.Valid ? _setPassRec.LastValue : 0L;
+                Batches = _batchesRec.Valid ? _batchesRec.LastValue : 0L;
+                Triangles = _trianglesRec.Valid ? _trianglesRec.LastValue : 0L;
+                Vertices = _verticesRec.Valid ? _verticesRec.LastValue : 0L;
+                MainThreadMs = _mainThreadRec.Valid ? _mainThreadRec.LastValue * 1e-6f : FrameMs;
+                GcAllocBytes = _gcAllocRec.Valid ? _gcAllocRec.LastValue : 0L;
+                TextureMb = _texMemRec.Valid ? _texMemRec.LastValue / (1024f * 1024f) : 0f;
+                MeshMb = _meshMemRec.Valid ? _meshMemRec.LastValue / (1024f * 1024f) : 0f;
+                GcGen0 = GC.CollectionCount(0);
+                GcGen1 = GC.CollectionCount(1);
+                GcGen2 = GC.CollectionCount(2);
+
+                if (!GraphPaused)
+                {
+                    bool isSpike = Fps < 30f || GcAllocBytes > 50 * 1024;
+                    Push(FpsHistory, Mathf.Clamp(Fps, 1f, 240f));
+                    Push(FrameMsHistory, Mathf.Clamp(FrameMs, 0.5f, 200f));
+                    Push(MemoryMbHistory, AllocatedMb);
+                    Push(DrawCallsHistory, DrawCalls);
+                    PushBool(SpikeMarkers, isSpike);
+                }
+
+                Array.Copy(FpsHistory, _fpsSortScratch, HistoryLength);
+                Array.Sort(_fpsSortScratch);
+                FpsOnePercentLow = _fpsSortScratch[0];
+            }
 
             _frameCounter = 0;
             _sampleElapsed = 0f;

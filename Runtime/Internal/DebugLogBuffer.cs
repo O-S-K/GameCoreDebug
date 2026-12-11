@@ -36,6 +36,7 @@ namespace GameCore.DebugTools
         private readonly int _capacity;
         private readonly List<DebugLogEntry> _entries;
         private readonly HashSet<string> _discoveredChannels = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, DebugLogEntry> _collapseScratchMap = new(128, StringComparer.Ordinal);
         private int _nextSeq;
         private bool _hooked;
 
@@ -170,9 +171,8 @@ namespace GameCore.DebugTools
 
             lock (_lock)
             {
-                Dictionary<string, DebugLogEntry> collapseMap = collapse
-                    ? new Dictionary<string, DebugLogEntry>(StringComparer.Ordinal)
-                    : null;
+                if (collapse) _collapseScratchMap.Clear();
+                Dictionary<string, DebugLogEntry> collapseMap = collapse ? _collapseScratchMap : null;
 
                 for (int i = 0; i < _entries.Count; i++)
                 {

@@ -23,6 +23,9 @@ namespace GameCore.DebugTools
     {
         private const string PrefSplitRatio = "GameCore.Debug.HierSplitRatio.v2";
         private const string PrefSideBySide = "GameCore.Debug.HierSideBySide.v2";
+        private const float TreeRowHeight = 26f;
+        private const int MaxGuideDepth = 8;
+        private const int MaxTreeItems = 2500;
 
         // Clean RuntimeInspector / Unity Pro Dark Palette (matching reference screenshot)
         private static readonly Color TreeBgColor = new Color(0.180f, 0.184f, 0.192f, 1f);
@@ -55,6 +58,42 @@ namespace GameCore.DebugTools
             }
         }
 
+        private struct FlatTreeItem
+        {
+            public bool IsSceneHeader;
+            public string SceneKey;
+            public string DisplayName;
+            public GameObject Target;
+            public int Depth;
+            public int ChildCount;
+            public bool Expanded;
+            public bool IsLastSibling;
+            public uint AncestorHasNextMask;
+        }
+
+        private struct GuideSlot
+        {
+            public GameObject CellObj;
+            public RectTransform VRect;
+            public Image VImg;
+            public GameObject HObj;
+            public Image HImg;
+        }
+
+        private sealed class RecycledTreeRow
+        {
+            public RectTransform Root;
+            public Image BgImage;
+            public Button RowButton;
+            public GuideSlot[] Guides;
+            public GameObject ArrowHitObj;
+            public Button ArrowButton;
+            public Text ArrowText;
+            public Text NameText;
+            public Image HairlineImg;
+            public int BoundIndex = -1;
+        }
+
         private readonly RectTransform _pageRoot;
         private readonly RectTransform _splitContainer;
         private readonly RectTransform _treeHost;
@@ -64,6 +103,8 @@ namespace GameCore.DebugTools
         private readonly RectTransform _inspHost;
         private readonly LayoutElement _inspLayout;
         private readonly Text _layoutToggleLabel;
+        private readonly ScrollRect _treeScrollRect;
+        private readonly RectTransform _treeViewport;
         private readonly RectTransform _treeContent;
         private readonly RectTransform _inspectorContent;
         private readonly Action<string> _showStatus;
@@ -73,7 +114,11 @@ namespace GameCore.DebugTools
         private readonly HashSet<int> _expandedIds = new();
         private readonly HashSet<string> _collapsedScenes = new(StringComparer.Ordinal);
         private readonly HashSet<string> _collapsedComponents = new(StringComparer.Ordinal);
-        private readonly List<bool> _ancestorHasNext = new(16);
+        private readonly List<FlatTreeItem> _flatItems = new(256);
+        private readonly List<RecycledTreeRow> _treePool = new(28);
+        private readonly List<GameObject> _sceneRootsScratch = new(64);
+        private float _totalTreeHeight;
+        private float _lastTreeScrollY = -9999f;
 
         private string _searchQuery = string.Empty;
         private GameObject _selectedGo;
@@ -146,12 +191,13 @@ namespace GameCore.DebugTools
             scLe.minHeight = 140f;
             scLe.flexibleHeight = 1f;
 
-            // Left Pane: Hierarchy Tree
+            // Left Pane: Virtualized 0-Destroy Hierarchy Tree
             _treeHost = CreateRect("HierarchyTreePane", _splitContainer);
             _treeLayout = _treeHost.gameObject.AddComponent<LayoutElement>();
             _treeLayout.minWidth = 110f;
             _treeLayout.minHeight = 90f;
-            CreateCleanScroll(_treeHost, "TreeScroll", TreeBgColor, out _treeContent, spacing: 0f, padH: 0, padV: 0);
+            CreateVirtualizedTreeScroll(_treeHost, "TreeScroll", TreeBgColor, out _treeScrollRect, out _treeViewport, out _treeContent);
+            _treeScrollRect.onValueChanged.AddListener(_ => UpdateVisibleTreeRows(forceRebind: false));
 
             // Draggable Splitter Handle
             _splitterRect = CreateRect("HierSplitter", _splitContainer);
@@ -274,119 +320,111 @@ namespace GameCore.DebugTools
         public void SelectGameObject(GameObject go)
         {
             _selectedGo = go;
+            bool expandedAnyParent = false;
             if (go != null)
             {
                 var cur = go.transform.parent;
                 while (cur != null)
                 {
-                    _expandedIds.Add(cur.gameObject.GetInstanceID());
+                    if (_expandedIds.Add(cur.gameObject.GetInstanceID()))
+                        expandedAnyParent = true;
                     cur = cur.parent;
                 }
                 _onHighlightObject?.Invoke(go);
             }
-            RefreshTree();
+
+            if (expandedAnyParent || _flatItems.Count == 0)
+                RefreshTree();
+            else
+                UpdateVisibleTreeRows(forceRebind: true);
+
             RebuildInspector(go);
         }
 
         // ==========================================================
-        // LEFT PANE — CLEAN RUNTIME HIERARCHY WITH GUIDE LINES
+        // LEFT PANE — VIRTUALIZED 0-DESTROY HIERARCHY TREE
         // ==========================================================
         public void RefreshTree()
         {
-            ClearChildren(_treeContent);
+            _flatItems.Clear();
 
             bool filtering = !string.IsNullOrWhiteSpace(_searchQuery);
-            int shown = 0;
-
             int sceneCount = SceneManager.sceneCount;
-            var roots = new List<GameObject>(32);
-            for (int s = 0; s < sceneCount && shown < 220; s++)
+
+            for (int s = 0; s < sceneCount && _flatItems.Count < MaxTreeItems; s++)
             {
                 var scene = SceneManager.GetSceneAt(s);
                 if (!scene.IsValid() || !scene.isLoaded) continue;
-                roots.Clear();
-                scene.GetRootGameObjects(roots);
+                _sceneRootsScratch.Clear();
+                scene.GetRootGameObjects(_sceneRootsScratch);
                 string sceneKey = "scene:" + scene.name;
                 bool open = filtering || !_collapsedScenes.Contains(sceneKey);
-                AddSceneHeader(sceneKey, scene.name, open);
+
+                _flatItems.Add(new FlatTreeItem
+                {
+                    IsSceneHeader = true,
+                    SceneKey = sceneKey,
+                    DisplayName = scene.name,
+                    Expanded = open
+                });
+
                 if (open)
                 {
-                    _ancestorHasNext.Clear();
-                    for (int i = 0; i < roots.Count && shown < 220; i++)
-                    {
-                        bool isLast = (i == roots.Count - 1);
-                        DrawNodeRecursive(roots[i], 0, isLast, filtering, ref shown);
-                    }
+                    int rootCount = _sceneRootsScratch.Count;
+                    for (int i = 0; i < rootCount && _flatItems.Count < MaxTreeItems; i++)
+                        CollectFlatRecursive(_sceneRootsScratch[i], 0, i == rootCount - 1, 0u, filtering);
                 }
             }
 
             var ddolRoots = GetDontDestroyOnLoadRoots();
-            var visibleDdol = new List<GameObject>(ddolRoots.Count);
+            int visibleDdolCount = 0;
             for (int i = 0; i < ddolRoots.Count; i++)
             {
                 if (ddolRoots[i] != null && !ddolRoots[i].name.StartsWith("[GameCore.Debug", StringComparison.Ordinal))
-                    visibleDdol.Add(ddolRoots[i]);
+                    visibleDdolCount++;
             }
 
-            if (visibleDdol.Count > 0 && shown < 220)
+            if (visibleDdolCount > 0 && _flatItems.Count < MaxTreeItems)
             {
                 const string ddolKey = "scene:DontDestroyOnLoad";
                 bool open = filtering || !_collapsedScenes.Contains(ddolKey);
-                AddSceneHeader(ddolKey, "DontDestroyOnLoad", open);
+                _flatItems.Add(new FlatTreeItem
+                {
+                    IsSceneHeader = true,
+                    SceneKey = ddolKey,
+                    DisplayName = "DontDestroyOnLoad",
+                    Expanded = open
+                });
+
                 if (open)
                 {
-                    _ancestorHasNext.Clear();
-                    for (int i = 0; i < visibleDdol.Count && shown < 220; i++)
+                    int seen = 0;
+                    for (int i = 0; i < ddolRoots.Count && _flatItems.Count < MaxTreeItems; i++)
                     {
-                        bool isLast = (i == visibleDdol.Count - 1);
-                        DrawNodeRecursive(visibleDdol[i], 0, isLast, filtering, ref shown);
+                        var r = ddolRoots[i];
+                        if (r == null || r.name.StartsWith("[GameCore.Debug", StringComparison.Ordinal))
+                            continue;
+                        seen++;
+                        CollectFlatRecursive(r, 0, seen == visibleDdolCount, 0u, filtering);
                     }
                 }
             }
+
+            _totalTreeHeight = Mathf.Max(_flatItems.Count * TreeRowHeight + 4f, _treeViewport.rect.height);
+            _treeContent.sizeDelta = new Vector2(0f, _totalTreeHeight);
+            float maxScroll = Mathf.Max(0f, _totalTreeHeight - _treeViewport.rect.height);
+            if (_treeContent.anchoredPosition.y > maxScroll)
+                _treeContent.anchoredPosition = new Vector2(0f, maxScroll);
+
+            UpdateVisibleTreeRows(forceRebind: true);
 
             if (_selectedGo == null)
                 RebuildInspector(null);
         }
 
-        private void AddSceneHeader(string sceneKey, string title, bool expanded)
+        private void CollectFlatRecursive(GameObject go, int depth, bool isLastSibling, uint ancestorMask, bool filtering)
         {
-            var hdr = CreateRect("SceneHdr_" + title, _treeContent);
-            SetFixedHeight(hdr.gameObject, 26f);
-            var bg = AddFlatImage(hdr, SceneHeaderBg, raycastTarget: true);
-            var btn = hdr.gameObject.AddComponent<Button>();
-            btn.targetGraphic = bg;
-            btn.transition = Selectable.Transition.None;
-            btn.onClick.AddListener(() =>
-            {
-                if (!_collapsedScenes.Add(sceneKey)) _collapsedScenes.Remove(sceneKey);
-                RefreshTree();
-            });
-
-            var hlg = hdr.gameObject.AddComponent<HorizontalLayoutGroup>();
-            hlg.padding = new RectOffset(8, 8, 0, 0);
-            hlg.spacing = 6f;
-            hlg.childAlignment = TextAnchor.MiddleLeft;
-            hlg.childControlHeight = true;
-            hlg.childControlWidth = true;
-            hlg.childForceExpandHeight = true;
-            hlg.childForceExpandWidth = false;
-
-            var chev = CreateText("Chev", hdr, expanded ? "▼" : "▶", 10, FontStyle.Normal, ArrowMuted);
-            chev.alignment = TextAnchor.MiddleCenter;
-            chev.resizeTextForBestFit = false;
-            SetFixedWidth(chev.gameObject, 14f);
-
-            var nameTxt = CreateText("Name", hdr, title, 11, FontStyle.Normal, ActiveNodeText);
-            nameTxt.alignment = TextAnchor.MiddleLeft;
-            nameTxt.resizeTextForBestFit = false;
-            nameTxt.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
-
-            AddBottomHairline(hdr, new Color(0.14f, 0.145f, 0.155f, 1f));
-        }
-
-        private void DrawNodeRecursive(GameObject go, int depth, bool isLastSibling, bool filtering, ref int shown)
-        {
-            if (go == null || shown >= 220) return;
+            if (go == null || _flatItems.Count >= MaxTreeItems) return;
 
             bool matches = MatchesSmartQuery(go);
             int childCount = go.transform.childCount;
@@ -394,35 +432,95 @@ namespace GameCore.DebugTools
 
             if (matches)
             {
-                shown++;
-                DrawTreeRow(go, depth, isLastSibling, childCount, expanded);
+                _flatItems.Add(new FlatTreeItem
+                {
+                    IsSceneHeader = false,
+                    Target = go,
+                    DisplayName = go.name,
+                    Depth = depth,
+                    ChildCount = childCount,
+                    Expanded = expanded,
+                    IsLastSibling = isLastSibling,
+                    AncestorHasNextMask = ancestorMask
+                });
             }
 
             if (expanded && childCount > 0)
             {
-                _ancestorHasNext.Add(!isLastSibling);
-                for (int i = 0; i < childCount && shown < 220; i++)
+                uint childMask = ancestorMask;
+                if (depth < 32 && !isLastSibling)
+                    childMask |= (1u << depth);
+
+                for (int i = 0; i < childCount && _flatItems.Count < MaxTreeItems; i++)
                 {
-                    bool childLast = (i == childCount - 1);
-                    DrawNodeRecursive(go.transform.GetChild(i).gameObject, depth + 1, childLast, filtering, ref shown);
+                    CollectFlatRecursive(
+                        go.transform.GetChild(i).gameObject,
+                        depth + 1,
+                        i == childCount - 1,
+                        childMask,
+                        filtering);
                 }
-                _ancestorHasNext.RemoveAt(_ancestorHasNext.Count - 1);
             }
         }
 
-        private void DrawTreeRow(GameObject go, int depth, bool isLastSibling, int childCount, bool expanded)
+        private void UpdateVisibleTreeRows(bool forceRebind)
         {
-            var row = CreateRect("Node_" + go.name, _treeContent);
-            SetFixedHeight(row.gameObject, 26f);
+            float scrollY = _treeContent.anchoredPosition.y;
+            if (!forceRebind && Mathf.Abs(scrollY - _lastTreeScrollY) < 4f)
+                return;
+            _lastTreeScrollY = scrollY;
 
-            bool isSelected = _selectedGo == go;
-            var bg = AddFlatImage(row, isSelected ? RowSelectedBg : TreeBgColor, raycastTarget: true);
-            var rowBtn = row.gameObject.AddComponent<Button>();
+            int count = _flatItems.Count;
+            if (count == 0)
+            {
+                for (int i = 0; i < _treePool.Count; i++)
+                    if (_treePool[i].Root.gameObject.activeSelf) _treePool[i].Root.gameObject.SetActive(false);
+                return;
+            }
+
+            float vpHeight = Mathf.Max(180f, _treeViewport.rect.height);
+            int first = Mathf.Clamp(Mathf.FloorToInt(Mathf.Max(0f, scrollY - TreeRowHeight) / TreeRowHeight), 0, count - 1);
+            int last = Mathf.Clamp(Mathf.CeilToInt((scrollY + vpHeight + TreeRowHeight) / TreeRowHeight), first, count);
+            int needed = Mathf.Max(0, last - first);
+
+            while (_treePool.Count < needed)
+                _treePool.Add(CreateRecycledTreeRow());
+
+            for (int p = 0; p < _treePool.Count; p++)
+            {
+                var row = _treePool[p];
+                if (p >= needed)
+                {
+                    if (row.Root.gameObject.activeSelf) row.Root.gameObject.SetActive(false);
+                    row.BoundIndex = -1;
+                    continue;
+                }
+
+                int dataIdx = first + p;
+                if (!row.Root.gameObject.activeSelf) row.Root.gameObject.SetActive(true);
+
+                row.Root.anchoredPosition = new Vector2(0f, -(dataIdx * TreeRowHeight));
+                row.Root.sizeDelta = new Vector2(0f, TreeRowHeight);
+
+                if (forceRebind || row.BoundIndex != dataIdx)
+                    BindTreeRow(row, dataIdx);
+            }
+        }
+
+        private RecycledTreeRow CreateRecycledTreeRow()
+        {
+            var root = CreateRect("TreeRow", _treeContent);
+            root.anchorMin = new Vector2(0f, 1f);
+            root.anchorMax = new Vector2(1f, 1f);
+            root.pivot = new Vector2(0.5f, 1f);
+            root.sizeDelta = new Vector2(0f, TreeRowHeight);
+
+            var bg = AddFlatImage(root, TreeBgColor, raycastTarget: true);
+            var rowBtn = root.gameObject.AddComponent<Button>();
             rowBtn.targetGraphic = bg;
             rowBtn.transition = Selectable.Transition.None;
-            rowBtn.onClick.AddListener(() => SelectGameObject(go));
 
-            var hlg = row.gameObject.AddComponent<HorizontalLayoutGroup>();
+            var hlg = root.gameObject.AddComponent<HorizontalLayoutGroup>();
             hlg.padding = new RectOffset(8, 6, 0, 0);
             hlg.spacing = 4f;
             hlg.childAlignment = TextAnchor.MiddleLeft;
@@ -431,72 +529,164 @@ namespace GameCore.DebugTools
             hlg.childForceExpandHeight = true;
             hlg.childForceExpandWidth = false;
 
-            // Tree Indent Guide Lines: vertical ancestor rails + horizontal L/T connector to child
-            int clampedDepth = Mathf.Min(depth, 10);
-            for (int d = 0; d < clampedDepth; d++)
+            // Pre-allocated guide rail slots (0-Destroy, 0-Instantiate on expand/scroll!)
+            var guides = new GuideSlot[MaxGuideDepth];
+            for (int d = 0; d < MaxGuideDepth; d++)
             {
-                var cell = CreateRect("Guide_" + d, row);
+                var cell = CreateRect("G" + d, root);
                 SetFixedWidth(cell.gameObject, 16f);
 
-                bool isImmediateParent = (d == clampedDepth - 1);
-                bool drawFullVertical = !isImmediateParent && (d < _ancestorHasNext.Count && _ancestorHasNext[d]);
+                var vRect = CreateRect("V", cell);
+                vRect.anchorMin = new Vector2(0.5f, 0f);
+                vRect.anchorMax = new Vector2(0.5f, 1f);
+                vRect.pivot = new Vector2(0.5f, 0.5f);
+                vRect.anchoredPosition = Vector2.zero;
+                vRect.sizeDelta = new Vector2(1f, 0f);
+                var vImg = AddFlatImage(vRect, GuideLineColor, raycastTarget: false);
 
-                if (drawFullVertical || isImmediateParent)
-                {
-                    var vLine = CreateRect("V", cell);
-                    vLine.anchorMin = new Vector2(0.5f, isImmediateParent && isLastSibling ? 0.5f : 0f);
-                    vLine.anchorMax = new Vector2(0.5f, 1f);
-                    vLine.pivot = new Vector2(0.5f, 0.5f);
-                    vLine.anchoredPosition = Vector2.zero;
-                    vLine.sizeDelta = new Vector2(1f, 0f);
-                    AddFlatImage(vLine, isSelected ? new Color(0.65f, 0.80f, 0.95f, 0.70f) : GuideLineColor, raycastTarget: false);
-                }
+                var hRect = CreateRect("H", cell);
+                hRect.anchorMin = new Vector2(0.5f, 0.5f);
+                hRect.anchorMax = new Vector2(1f, 0.5f);
+                hRect.pivot = new Vector2(0f, 0.5f);
+                hRect.anchoredPosition = Vector2.zero;
+                hRect.sizeDelta = new Vector2(0f, 1f);
+                var hImg = AddFlatImage(hRect, GuideLineColor, raycastTarget: false);
 
-                if (isImmediateParent)
+                cell.gameObject.SetActive(false);
+                guides[d] = new GuideSlot
                 {
-                    var hLine = CreateRect("H", cell);
-                    hLine.anchorMin = new Vector2(0.5f, 0.5f);
-                    hLine.anchorMax = new Vector2(1f, 0.5f);
-                    hLine.pivot = new Vector2(0f, 0.5f);
-                    hLine.anchoredPosition = Vector2.zero;
-                    hLine.sizeDelta = new Vector2(0f, 1f);
-                    AddFlatImage(hLine, isSelected ? new Color(0.65f, 0.80f, 0.95f, 0.70f) : GuideLineColor, raycastTarget: false);
-                }
+                    CellObj = cell.gameObject,
+                    VRect = vRect,
+                    VImg = vImg,
+                    HObj = hRect.gameObject,
+                    HImg = hImg
+                };
             }
 
-            // Clean Foldout Arrow (16px) — NO box background, NO dot on leaf nodes (exact reference style!)
-            var arrowHost = CreateRect("Arrow", row);
+            // Clean Foldout Arrow (16px)
+            var arrowHost = CreateRect("Arrow", root);
             SetFixedWidth(arrowHost.gameObject, 16f);
-            if (childCount > 0)
-            {
-                int id = go.GetInstanceID();
-                var arrowHit = AddFlatImage(arrowHost, Color.clear, raycastTarget: true);
-                var expBtn = arrowHost.gameObject.AddComponent<Button>();
-                expBtn.targetGraphic = arrowHit;
-                expBtn.transition = Selectable.Transition.None;
-                expBtn.onClick.AddListener(() =>
-                {
-                    if (!_expandedIds.Add(id)) _expandedIds.Remove(id);
-                    RefreshTree();
-                });
+            var arrowHit = AddFlatImage(arrowHost, Color.clear, raycastTarget: true);
+            var arrowBtn = arrowHost.gameObject.AddComponent<Button>();
+            arrowBtn.targetGraphic = arrowHit;
+            arrowBtn.transition = Selectable.Transition.None;
+            var arrowTxt = CreateText("Chev", arrowHost, "▶", 10, FontStyle.Normal, ArrowMuted);
+            arrowTxt.alignment = TextAnchor.MiddleCenter;
+            arrowTxt.resizeTextForBestFit = false;
+            FullAnchor(arrowTxt.rectTransform);
 
-                var chev = CreateText("Chev", arrowHost, expanded ? "▼" : "▶", 10, FontStyle.Normal, isSelected ? Color.white : ArrowMuted);
-                chev.alignment = TextAnchor.MiddleCenter;
-                chev.resizeTextForBestFit = false;
-                FullAnchor(chev.rectTransform);
-            }
-
-            // Crisp Object Name (Active = bright, Inactive = dimmed grey, Selected = white)
-            var nameTxt = CreateText("Name", row, go.name, 11, FontStyle.Normal,
-                isSelected ? Color.white : (go.activeInHierarchy ? ActiveNodeText : InactiveNodeText));
+            // Object / Scene Name
+            var nameTxt = CreateText("Name", root, string.Empty, 11, FontStyle.Normal, ActiveNodeText);
             nameTxt.alignment = TextAnchor.MiddleLeft;
             nameTxt.resizeTextForBestFit = false;
             nameTxt.horizontalOverflow = HorizontalWrapMode.Overflow;
             nameTxt.verticalOverflow = VerticalWrapMode.Truncate;
             nameTxt.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
 
-            // Subtle full-width horizontal alignment hairline on every row (user requested!)
-            AddBottomHairline(row, isSelected ? new Color(0.22f, 0.46f, 0.68f, 0.75f) : RowHairlineColor);
+            // Subtle full-width horizontal alignment hairline at bottom of row
+            var lineRect = CreateRect("Hairline", root);
+            lineRect.gameObject.AddComponent<LayoutElement>().ignoreLayout = true;
+            lineRect.anchorMin = new Vector2(0f, 0f);
+            lineRect.anchorMax = new Vector2(1f, 0f);
+            lineRect.pivot = new Vector2(0.5f, 0f);
+            lineRect.anchoredPosition = Vector2.zero;
+            lineRect.sizeDelta = new Vector2(0f, 1f);
+            var hairlineImg = AddFlatImage(lineRect, RowHairlineColor, raycastTarget: false);
+
+            return new RecycledTreeRow
+            {
+                Root = root,
+                BgImage = bg,
+                RowButton = rowBtn,
+                Guides = guides,
+                ArrowHitObj = arrowHit.gameObject,
+                ArrowButton = arrowBtn,
+                ArrowText = arrowTxt,
+                NameText = nameTxt,
+                HairlineImg = hairlineImg
+            };
+        }
+
+        private void BindTreeRow(RecycledTreeRow row, int dataIdx)
+        {
+            row.BoundIndex = dataIdx;
+            var item = _flatItems[dataIdx];
+
+            if (item.IsSceneHeader)
+            {
+                for (int d = 0; d < MaxGuideDepth; d++)
+                    if (row.Guides[d].CellObj.activeSelf) row.Guides[d].CellObj.SetActive(false);
+
+                row.BgImage.color = SceneHeaderBg;
+                row.HairlineImg.color = new Color(0.14f, 0.145f, 0.155f, 1f);
+                row.ArrowButton.interactable = false;
+                row.ArrowText.text = item.Expanded ? "▼" : "▶";
+                row.ArrowText.color = ArrowMuted;
+                row.NameText.text = item.DisplayName;
+                row.NameText.color = ActiveNodeText;
+
+                string sceneKey = item.SceneKey;
+                row.RowButton.onClick.RemoveAllListeners();
+                row.RowButton.onClick.AddListener(() =>
+                {
+                    if (!_collapsedScenes.Add(sceneKey)) _collapsedScenes.Remove(sceneKey);
+                    RefreshTree();
+                });
+                return;
+            }
+
+            GameObject go = item.Target;
+            bool isSelected = go != null && _selectedGo == go;
+            bool isActive = go != null && go.activeInHierarchy;
+
+            row.BgImage.color = isSelected ? RowSelectedBg : TreeBgColor;
+            row.HairlineImg.color = isSelected ? new Color(0.22f, 0.46f, 0.68f, 0.75f) : RowHairlineColor;
+            Color guideCol = isSelected ? new Color(0.65f, 0.80f, 0.95f, 0.70f) : GuideLineColor;
+
+            int clampedDepth = Mathf.Min(item.Depth, MaxGuideDepth);
+            for (int d = 0; d < MaxGuideDepth; d++)
+            {
+                var g = row.Guides[d];
+                bool showCell = d < clampedDepth;
+                if (g.CellObj.activeSelf != showCell) g.CellObj.SetActive(showCell);
+                if (!showCell) continue;
+
+                bool isImmediateParent = (d == clampedDepth - 1);
+                bool drawAncestorRail = !isImmediateParent && ((item.AncestorHasNextMask & (1u << d)) != 0u);
+                bool showV = drawAncestorRail || isImmediateParent;
+
+                if (g.VImg.gameObject.activeSelf != showV) g.VImg.gameObject.SetActive(showV);
+                if (showV)
+                {
+                    g.VRect.anchorMin = new Vector2(0.5f, isImmediateParent && item.IsLastSibling ? 0.5f : 0f);
+                    g.VImg.color = guideCol;
+                }
+
+                if (g.HObj.activeSelf != isImmediateParent) g.HObj.SetActive(isImmediateParent);
+                if (isImmediateParent) g.HImg.color = guideCol;
+            }
+
+            bool hasChildren = item.ChildCount > 0;
+            row.ArrowButton.interactable = hasChildren;
+            row.ArrowText.text = hasChildren ? (item.Expanded ? "▼" : "▶") : string.Empty;
+            row.ArrowText.color = isSelected ? Color.white : ArrowMuted;
+
+            row.ArrowButton.onClick.RemoveAllListeners();
+            if (hasChildren && go != null)
+            {
+                int id = go.GetInstanceID();
+                row.ArrowButton.onClick.AddListener(() =>
+                {
+                    if (!_expandedIds.Add(id)) _expandedIds.Remove(id);
+                    RefreshTree();
+                });
+            }
+
+            row.NameText.text = item.DisplayName;
+            row.NameText.color = isSelected ? Color.white : (isActive ? ActiveNodeText : InactiveNodeText);
+
+            row.RowButton.onClick.RemoveAllListeners();
+            row.RowButton.onClick.AddListener(() => SelectGameObject(go));
         }
 
         // ==========================================================
@@ -1258,6 +1448,40 @@ namespace GameCore.DebugTools
             if (parent == null) return;
             for (int i = parent.childCount - 1; i >= 0; i--)
                 UnityEngine.Object.Destroy(parent.GetChild(i).gameObject);
+        }
+
+        private static void CreateVirtualizedTreeScroll(
+            RectTransform parent,
+            string name,
+            Color bgColor,
+            out ScrollRect scrollRect,
+            out RectTransform viewport,
+            out RectTransform content)
+        {
+            var scrollRoot = CreateRect(name, parent);
+            FullAnchor(scrollRoot);
+            AddFlatImage(scrollRoot, bgColor, raycastTarget: true);
+            AddBorderOverlay(scrollRoot, FieldBoxBorder);
+
+            scrollRect = scrollRoot.gameObject.AddComponent<ScrollRect>();
+            scrollRect.horizontal = false;
+            scrollRect.vertical = true;
+            scrollRect.scrollSensitivity = 36f;
+            scrollRect.movementType = ScrollRect.MovementType.Clamped;
+
+            viewport = CreateRect("Viewport", scrollRoot);
+            FullAnchor(viewport);
+            viewport.gameObject.AddComponent<RectMask2D>();
+
+            content = CreateRect("Content", viewport);
+            content.anchorMin = new Vector2(0f, 1f);
+            content.anchorMax = new Vector2(1f, 1f);
+            content.pivot = new Vector2(0.5f, 1f);
+            content.anchoredPosition = Vector2.zero;
+            content.sizeDelta = Vector2.zero;
+
+            scrollRect.viewport = viewport;
+            scrollRect.content = content;
         }
 
         private static void CreateCleanScroll(RectTransform parent, string name, Color bgColor, out RectTransform content, float spacing, int padH, int padV)

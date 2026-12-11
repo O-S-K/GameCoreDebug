@@ -112,6 +112,7 @@ namespace GameCore.DebugTools
         private int _lastScreenH;
         private int _lastErrorCountSeen;
         private float _nextCoreRefresh;
+        private float _nextSystemSlowRefresh;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetStatics()
@@ -294,6 +295,7 @@ namespace GameCore.DebugTools
             }
 
             _panelOpen = open;
+            _sampler?.SetDetailedProfilingEnabled(open);
             if (_panelRoot != null) _panelRoot.gameObject.SetActive(open);
             RefreshBubbleAndPinnedVisibility();
 
@@ -1361,8 +1363,12 @@ namespace GameCore.DebugTools
                     break;
                 case Tab.System:
                     if (_profilerSummaryText != null) _profilerSummaryText.text = _sampler.FormatFullProfilerSummary();
-                    if (_leakDeltaText != null && _sampler.Baseline.Valid) _leakDeltaText.text = _sampler.FormatBaselineDelta();
-                    if (_systemInfoText != null) _systemInfoText.text = DebugBugReporter.BuildDeviceInfo(_sampler);
+                    if (Time.unscaledTime >= _nextSystemSlowRefresh)
+                    {
+                        _nextSystemSlowRefresh = Time.unscaledTime + 1.5f;
+                        if (_leakDeltaText != null && _sampler.Baseline.Valid) _leakDeltaText.text = _sampler.FormatBaselineDelta();
+                        if (_systemInfoText != null) _systemInfoText.text = DebugBugReporter.BuildDeviceInfo(_sampler);
+                    }
                     DebugGraphRenderer.Redraw(_fpsGraph, _sampler.FpsHistory, _sampler.SpikeMarkers, SuccessColor);
                     DebugGraphRenderer.Redraw(_msGraph, _sampler.FrameMsHistory, _sampler.SpikeMarkers, AccentColor);
                     DebugGraphRenderer.Redraw(_ramGraph, _sampler.MemoryMbHistory, null, WarningColor);

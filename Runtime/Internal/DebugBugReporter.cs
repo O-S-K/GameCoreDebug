@@ -88,21 +88,34 @@ namespace GameCore.DebugTools
             return reportDir;
         }
 
+        private static string s_StaticHardwareHeader;
+        private static readonly StringBuilder s_DeviceInfoSb = new StringBuilder(512);
+
+        private static string GetStaticHardwareHeader()
+        {
+            if (s_StaticHardwareHeader != null) return s_StaticHardwareHeader;
+            var sb = new StringBuilder(256);
+            sb.AppendLine($"App: {Application.productName} v{Application.version} ({Application.identifier})");
+            sb.AppendLine($"Unity: {Application.unityVersion}");
+            sb.AppendLine($"Device: {SystemInfo.deviceModel} ({SystemInfo.operatingSystem})");
+            sb.AppendLine($"CPU: {SystemInfo.processorType} ({SystemInfo.processorCount} cores) | SysRAM: {SystemInfo.systemMemorySize} MB");
+            sb.Append($"GPU: {SystemInfo.graphicsDeviceName} ({SystemInfo.graphicsDeviceType}, {SystemInfo.graphicsMemorySize} MB)");
+            s_StaticHardwareHeader = sb.ToString();
+            return s_StaticHardwareHeader;
+        }
+
         public static string BuildDeviceInfo(DebugProfilerSampler sampler)
         {
             var sa = Screen.safeArea;
-            var sb = new StringBuilder(512);
-            sb.AppendLine($"Timestamp: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
-            sb.AppendLine($"App: {Application.productName} v{Application.version} ({Application.identifier})");
-            sb.AppendLine($"Scene: {SceneManager.GetActiveScene().name} | Unity: {Application.unityVersion}");
-            sb.AppendLine($"Device: {SystemInfo.deviceModel} ({SystemInfo.operatingSystem})");
-            sb.AppendLine($"CPU: {SystemInfo.processorType} ({SystemInfo.processorCount} cores) | SysRAM: {SystemInfo.systemMemorySize} MB");
-            sb.AppendLine($"GPU: {SystemInfo.graphicsDeviceName} ({SystemInfo.graphicsDeviceType}, {SystemInfo.graphicsMemorySize} MB)");
-            sb.AppendLine($"Screen: {Screen.width}x{Screen.height} @ {Screen.dpi:0} DPI | SafeArea: ({sa.x:0},{sa.y:0},{sa.width:0}x{sa.height:0})");
-            sb.AppendLine($"Battery: {(SystemInfo.batteryLevel >= 0 ? $"{SystemInfo.batteryLevel * 100f:0}%" : "N/A")} ({SystemInfo.batteryStatus}) | Net: {Application.internetReachability}");
+            s_DeviceInfoSb.Length = 0;
+            s_DeviceInfoSb.Append("Timestamp: ").Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"))
+                          .Append(" | Scene: ").AppendLine(SceneManager.GetActiveScene().name);
+            s_DeviceInfoSb.AppendLine(GetStaticHardwareHeader());
+            s_DeviceInfoSb.Append($"Screen: {Screen.width}x{Screen.height} @ {Screen.dpi:0} DPI | SafeArea: ({sa.x:0},{sa.y:0},{sa.width:0}x{sa.height:0})\n");
+            s_DeviceInfoSb.Append($"Battery: {(SystemInfo.batteryLevel >= 0 ? $"{SystemInfo.batteryLevel * 100f:0}%" : "N/A")} ({SystemInfo.batteryStatus}) | Net: {Application.internetReachability}\n");
             if (sampler != null)
-                sb.AppendLine(sampler.FormatFullProfilerSummary());
-            return sb.ToString();
+                s_DeviceInfoSb.AppendLine(sampler.FormatFullProfilerSummary());
+            return s_DeviceInfoSb.ToString();
         }
 
         public static string BuildProfilerSnapshot(DebugProfilerSampler sampler)
