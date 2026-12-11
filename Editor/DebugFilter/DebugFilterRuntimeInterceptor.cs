@@ -48,6 +48,7 @@ namespace GameCore.DebugTools.Editor
 
         private DebugFilterRuntimeInterceptor(ILogHandler inner) => _inner = inner;
 
+        [HideInCallstack]
         public void LogFormat(LogType logType, UnityEngine.Object context, string format, params object[] args)
         {
             if (_inner == null) return;
@@ -72,6 +73,7 @@ namespace GameCore.DebugTools.Editor
             _inner.LogFormat(logType, context, format, args);
         }
 
+        [HideInCallstack]
         public void LogException(Exception exception, UnityEngine.Object context)
         {
             if (_inner == null) return;

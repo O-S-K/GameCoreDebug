@@ -13,6 +13,8 @@ namespace GameCore.DebugTools
         public string Timestamp;
         public string Channel;
         public string Condition;
+        public string FirstLine;
+        public string CallerLine;
         public string StackTrace;
         public LogType Type;
         public int CollapseCount;
@@ -72,7 +74,12 @@ namespace GameCore.DebugTools
         public void Add(string condition, string stackTrace, LogType type)
         {
             string msg = condition ?? string.Empty;
+            string stack = stackTrace ?? string.Empty;
             string channel = ExtractChannelTag(msg);
+            string firstLine = ExtractFirstLine(msg, out string secondMsgLine);
+            string callerLine = ExtractPrimaryCallerLine(stack);
+            if (string.IsNullOrEmpty(callerLine))
+                callerLine = secondMsgLine;
 
             lock (_lock)
             {
@@ -94,7 +101,9 @@ namespace GameCore.DebugTools
                     Timestamp = DateTime.Now.ToString("HH:mm:ss"),
                     Channel = channel,
                     Condition = msg,
-                    StackTrace = stackTrace ?? string.Empty,
+                    FirstLine = firstLine,
+                    CallerLine = callerLine,
+                    StackTrace = stack,
                     Type = type,
                     CollapseCount = 1
                 });
@@ -205,6 +214,8 @@ namespace GameCore.DebugTools
                                 Timestamp = e.Timestamp,
                                 Channel = e.Channel,
                                 Condition = e.Condition,
+                                FirstLine = e.FirstLine,
+                                CallerLine = e.CallerLine,
                                 StackTrace = e.StackTrace,
                                 Type = e.Type,
                                 CollapseCount = 1
@@ -305,6 +316,115 @@ namespace GameCore.DebugTools
             else ErrorCount = Math.Max(0, ErrorCount - 1);
         }
 
+        public static string ExtractFirstLine(string message, out string secondLine)
+        {
+            secondLine = string.Empty;
+            if (string.IsNullOrEmpty(message)) return string.Empty;
+
+            int nl = message.IndexOf('\n');
+            if (nl < 0)
+                return message.TrimEnd('\r');
+
+            string first = message.Substring(0, nl).TrimEnd('\r');
+            int restStart = nl + 1;
+            if (restStart < message.Length)
+            {
+                int nl2 = message.IndexOf('\n', restStart);
+                secondLine = (nl2 >= 0 ? message.Substring(restStart, nl2 - restStart) : message.Substring(restStart)).Trim();
+            }
+            return first;
+        }
+
+        public static string ExtractPrimaryCallerLine(string stackTrace)
+        {
+            if (string.IsNullOrEmpty(stackTrace)) return string.Empty;
+
+            int pos = 0;
+            int len = stackTrace.Length;
+            string fallback = string.Empty;
+
+            while (pos < len)
+            {
+                int end = stackTrace.IndexOf('\n', pos);
+                if (end < 0) end = len;
+                string line = stackTrace.Substring(pos, end - pos).Trim();
+                pos = end + 1;
+
+                if (string.IsNullOrEmpty(line)) continue;
+                if (string.IsNullOrEmpty(fallback)) fallback = line;
+
+                // Skip Unity & GameCore logging wrappers so the 2nd line shows the REAL user caller like Unity Editor Console
+                if (line.StartsWith("UnityEngine.Debug:", StringComparison.Ordinal) ||
+                    line.StartsWith("UnityEngine.DebugLogHandler:", StringComparison.Ordinal) ||
+                    line.StartsWith("UnityEngine.Logger:", StringComparison.Ordinal) ||
+                    line.Contains("UnityConsoleLogSink:") ||
+                    line.Contains("LogService:") ||
+                    line.Contains("DebugFilterRuntimeInterceptor:") ||
+                    line.Contains("DebugLogBuffer:"))
+                    continue;
+
+                return line;
+            }
+
+            return fallback;
+        }
+
+        /// <summary>
+        /// Truncates a string to maxVisibleChars WITHOUT ever slicing inside a Unity RichText tag (&lt;color=...&gt;, &lt;b&gt;),
+        /// and automatically closes any unclosed tags so RichText rendering never breaks!
+        /// </summary>
+        public static string TruncateRichTextSafe(string input, int maxVisibleChars)
+        {
+            if (string.IsNullOrEmpty(input) || maxVisibleChars <= 0) return string.Empty;
+
+            var sb = new StringBuilder(Mathf.Min(input.Length + 16, maxVisibleChars + 48));
+            var openTags = new Stack<string>(4);
+            int visible = 0;
+            bool truncated = false;
+
+            for (int i = 0; i < input.Length; i++)
+            {
+                char c = input[i];
+                if (c == '<')
+                {
+                    int close = input.IndexOf('>', i + 1);
+                    if (close > i)
+                    {
+                        string tag = input.Substring(i, close - i + 1);
+                        sb.Append(tag);
+                        if (tag.StartsWith("</", StringComparison.Ordinal))
+                        {
+                            if (openTags.Count > 0) openTags.Pop();
+                        }
+                        else if (!tag.EndsWith("/>", StringComparison.Ordinal))
+                        {
+                            int eq = tag.IndexOf('=');
+                            string tagName = eq > 1 ? tag.Substring(1, eq - 1) : tag.Substring(1, tag.Length - 2);
+                            if (tagName == "b" || tagName == "i" || tagName == "color" || tagName == "size")
+                                openTags.Push(tagName);
+                        }
+                        i = close;
+                        continue;
+                    }
+                }
+
+                if (visible >= maxVisibleChars)
+                {
+                    truncated = true;
+                    break;
+                }
+
+                sb.Append(c);
+                visible++;
+            }
+
+            if (truncated) sb.Append("...");
+            while (openTags.Count > 0)
+                sb.Append("</").Append(openTags.Pop()).Append('>');
+
+            return sb.ToString();
+        }
+
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetStaticState()
         {
@@ -313,6 +433,12 @@ namespace GameCore.DebugTools
                 s_Instance.Unhook();
                 s_Instance = null;
             }
+        }
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
+        private static void HookEarlyOnBoot()
+        {
+            Instance.EnsureHooked();
         }
     }
 }

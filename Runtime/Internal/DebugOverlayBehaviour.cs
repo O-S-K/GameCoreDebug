@@ -173,6 +173,11 @@ namespace GameCore.DebugTools
             DebugCommandRegistry.RegisterCliCommand("bugreport", "bugreport", _ => TriggerBugReport());
         }
 
+        private void OnEnable()
+        {
+            DebugLogBuffer.Instance.EnsureHooked();
+        }
+
         private void Awake()
         {
             _dockMode = (DebugDockMode)Mathf.Clamp(PlayerPrefs.GetInt(PrefDockMode, (int)DebugDockMode.Bottom), 0, 4);
