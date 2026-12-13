@@ -23,9 +23,11 @@ namespace GameCore.DebugTools.Editor
         static DebugFilterRuntimeInterceptor()
         {
             Install();
+            // Entering Play Mode no longer resets the counts by itself: with Console sync on they follow the Console
+            // (cleared only if its "Clear on Play" is on); without sync the old behaviour is kept.
             EditorApplication.playModeStateChanged += state =>
             {
-                if (state == PlayModeStateChange.EnteredPlayMode)
+                if (state == PlayModeStateChange.EnteredPlayMode && !DebugFilterState.Instance.SyncWithConsole)
                     DebugFilterState.Instance.ClearHitCounts();
             };
         }
@@ -54,7 +56,7 @@ namespace GameCore.DebugTools.Editor
             if (_inner == null) return;
 
             var state = DebugFilterState.Instance;
-            bool trackHits = state != null && state.ShowLiveHitCounts && Application.isPlaying;
+            bool trackHits = TrackHits(state);
             bool checkMute = state != null && state.HasAnyMutedRule;
 
             if (trackHits || checkMute)
@@ -70,6 +72,7 @@ namespace GameCore.DebugTools.Editor
                     return;
             }
 
+            ConsoleSync.NoteForwarded();
             _inner.LogFormat(logType, context, format, args);
         }
 
@@ -79,14 +82,19 @@ namespace GameCore.DebugTools.Editor
             if (_inner == null) return;
 
             var state = DebugFilterState.Instance;
-            bool trackHits = state != null && state.ShowLiveHitCounts && Application.isPlaying;
+            bool trackHits = TrackHits(state);
             bool checkMute = state != null && state.HasAnyMutedRule;
 
             if ((trackHits || checkMute) && InspectCaller(state, trackHits, checkMute, exception?.Message))
                 return;
 
+            ConsoleSync.NoteForwarded();
             _inner.LogException(exception, context);
         }
+
+        // With Console sync the window mirrors the Console, so editor-time logs (tools, importers) count too.
+        private static bool TrackHits(DebugFilterState state) =>
+            state != null && state.ShowLiveHitCounts && (Application.isPlaying || state.SyncWithConsole);
 
         private static bool InspectCaller(DebugFilterState state, bool trackHits, bool checkMute, string formattedMessage)
         {

@@ -87,6 +87,7 @@ namespace GameCore.DebugTools.Editor
             DebugFilterRuntimeInterceptor.Install();
             AssemblyReloadEvents.afterAssemblyReload += HandleAfterAssemblyReload;
             DebugFilterState.Instance.OnLiveHitsChanged += HandleLiveHitsChanged;
+            ConsoleSync.Cleared += Repaint;
             RefreshScan();
         }
 
@@ -94,6 +95,7 @@ namespace GameCore.DebugTools.Editor
         {
             AssemblyReloadEvents.afterAssemblyReload -= HandleAfterAssemblyReload;
             DebugFilterState.Instance.OnLiveHitsChanged -= HandleLiveHitsChanged;
+            ConsoleSync.Cleared -= Repaint;
         }
 
         private void HandleAfterAssemblyReload()
@@ -216,6 +218,19 @@ namespace GameCore.DebugTools.Editor
                 return;
             }
 
+            if (DebugFilterState.Instance.ShowLoggedOnly && !AnyLogged())
+            {
+                GUILayout.FlexibleSpace();
+                EditorGUILayout.LabelField(
+                    DebugFilterState.Instance.SyncWithConsole
+                        ? "Nothing logged since the Console was last cleared.\nLog lines appear here as they print. Click \"Logged\" to see every log line in code."
+                        : "Nothing logged yet.\nTurn on \"Sync with Console\" in ⋮ to count editor logs too, or click \"Logged\" to see every log line in code.",
+                    new GUIStyle(EditorStyles.centeredGreyMiniLabel) { wordWrap = true, fontSize = 12 }, GUILayout.ExpandWidth(true), GUILayout.MinHeight(60f));
+                GUILayout.FlexibleSpace();
+                DrawFooterBar();
+                return;
+            }
+
             bool isSearching = !string.IsNullOrWhiteSpace(_searchQuery);
             _scroll = EditorGUILayout.BeginScrollView(_scroll);
             switch (DebugFilterState.Instance.GroupMode)
@@ -241,10 +256,25 @@ namespace GameCore.DebugTools.Editor
             DrawFooterBar();
         }
 
+        private bool AnyLogged()
+        {
+            var state = DebugFilterState.Instance;
+            var all = _scan.AllLogs;
+            for (int i = 0; i < all.Count; i++)
+                if (state.GetHitCount(all[i]) > 0) return true;
+            return false;
+        }
+
         private void DrawTopToolbar()
         {
             using (new EditorGUILayout.HorizontalScope(EditorStyles.toolbar))
             {
+                if (GUILayout.Button(new GUIContent("Clear", "Clear Unity's Console and these hit counts (like the Console's Clear button)."), EditorStyles.toolbarButton, GUILayout.Width(44f)))
+                {
+                    ConsoleSync.ClearConsoleAndCounts();
+                    Repaint();
+                }
+
                 if (GUILayout.Button(new GUIContent($"Search ({_searchMode}) ▾", "Search Mode, Group By, Log Type & Filter Options"), EditorStyles.toolbarButton, GUILayout.Width(104f)))
                     ShowSearchFilterMenu();
 
@@ -297,13 +327,57 @@ namespace GameCore.DebugTools.Editor
                 if (GUILayout.Button(new GUIContent(actLbl, "Cycle All / Active Only / Muted Only"), EditorStyles.toolbarButton, GUILayout.Width(50f)))
                     _activeFilter = (ActiveFilter)(((int)_activeFilter + 1) % 3);
 
+                // Logged (mirrors the Console) / In code (every log line found in the project)
+                bool loggedOnly = state.ShowLoggedOnly;
+                string viewLbl = loggedOnly ? "Logged" : "In code";
+                if (GUILayout.Button(new GUIContent(viewLbl, loggedOnly
+                        ? "Showing only lines that printed since the Console was last cleared (counts match the Console). Click to show every log line in code."
+                        : "Showing every log line found in code. Click to show only lines that printed since the Console was last cleared."),
+                        EditorStyles.toolbarButton, GUILayout.Width(58f)))
+                {
+                    state.ShowLoggedOnly = !loggedOnly;
+                    state.Save();
+                }
+
                 GUILayout.FlexibleSpace();
 
-                // 1-click Severity Toggle Chips: Info | Warn | Error | Assert
-                _showLog = DrawSeverityChip(_infoIcon, _scan.TotalLogCount, _showLog, "Toggle Info logs");
-                _showWarn = DrawSeverityChip(_warnIcon, _scan.TotalWarnCount, _showWarn, "Toggle Warning logs");
-                _showErr = DrawSeverityChip(_errIcon, _scan.TotalErrorCount, _showErr, "Toggle Error & Exception logs");
-                _showAssert = DrawSeverityChip(_errIcon, _scan.TotalAssertCount, _showAssert, "Toggle Debug.Assert logs", "A:");
+                // 1-click Severity Toggle Chips: Info | Warn | Error | Assert — message counts in Logged view, line counts in code view.
+                CountForChips(out int logs, out int warns, out int errs, out int asserts);
+                string unit = state.ShowLoggedOnly ? "messages since the Console was cleared" : "log lines in code";
+                _showLog = DrawSeverityChip(_infoIcon, logs, _showLog, "Toggle Info logs (" + unit + ")");
+                _showWarn = DrawSeverityChip(_warnIcon, warns, _showWarn, "Toggle Warning logs (" + unit + ")");
+                _showErr = DrawSeverityChip(_errIcon, errs, _showErr, "Toggle Error & Exception logs (" + unit + ")");
+                _showAssert = DrawSeverityChip(_errIcon, asserts, _showAssert, "Toggle Debug.Assert logs (" + unit + ")", "A:");
+            }
+        }
+
+        private void CountForChips(out int logs, out int warns, out int errs, out int asserts)
+        {
+            var state = DebugFilterState.Instance;
+            if (!state.ShowLoggedOnly)
+            {
+                logs = _scan.TotalLogCount;
+                warns = _scan.TotalWarnCount;
+                errs = _scan.TotalErrorCount;
+                asserts = _scan.TotalAssertCount;
+                return;
+            }
+
+            // Messages printed since the last Console clear; muted lines are left out because the Console never showed them.
+            logs = warns = errs = asserts = 0;
+            var all = _scan.AllLogs;
+            for (int i = 0; i < all.Count; i++)
+            {
+                var log = all[i];
+                int hits = state.GetHitCount(log);
+                if (hits == 0 || !state.IsLogEnabled(log)) continue;
+                switch (log.Kind)
+                {
+                    case DebugFilterLogKind.Warning: warns += hits; break;
+                    case DebugFilterLogKind.Error: errs += hits; break;
+                    case DebugFilterLogKind.Assert: asserts += hits; break;
+                    default: logs += hits; break;
+                }
             }
         }
 
@@ -475,7 +549,13 @@ namespace GameCore.DebugTools.Editor
                 state.Save();
                 RefreshScan();
             });
-            menu.AddItem(new GUIContent("Show Live PlayMode Hit Counts (×N)"), state.ShowLiveHitCounts, () => { state.ShowLiveHitCounts = !state.ShowLiveHitCounts; state.Save(); Repaint(); });
+            menu.AddItem(new GUIContent("Show Live Hit Counts (×N)"), state.ShowLiveHitCounts, () => { state.ShowLiveHitCounts = !state.ShowLiveHitCounts; state.Save(); Repaint(); });
+            menu.AddItem(new GUIContent("Sync with Console (count editor logs, clear with the Console)"), state.SyncWithConsole, () =>
+            {
+                state.SyncWithConsole = !state.SyncWithConsole;
+                state.Save();
+                Repaint();
+            });
             menu.AddItem(new GUIContent("Show Source Preview Drawer"), _showPreviewDrawer, () => { _showPreviewDrawer = !_showPreviewDrawer; Repaint(); });
             menu.AddSeparator("");
             menu.AddItem(new GUIContent("Script Filter..."), false, () => ScriptVisibilityFilterWindow.Open(_scan, () => Repaint()));
@@ -613,6 +693,9 @@ namespace GameCore.DebugTools.Editor
 
         private bool MatchesFilters(DebugFilterScriptNode script, DebugFilterMethodNode method, DebugFilterLogSite log)
         {
+            var filterState = DebugFilterState.Instance;
+            if (filterState.ShowLoggedOnly && filterState.GetHitCount(log) == 0) return false;
+
             if (log.Kind == DebugFilterLogKind.Log && !_showLog) return false;
             if (log.Kind == DebugFilterLogKind.Warning && !_showWarn) return false;
             if (log.Kind == DebugFilterLogKind.Error && !_showErr) return false;
@@ -638,6 +721,26 @@ namespace GameCore.DebugTools.Editor
             };
         }
 
+        // Logged view: badges count messages printed since the last Console clear (muted lines never reached the Console).
+        private static (int logs, int warns, int errs, int asserts) LoggedCounts(IEnumerable<DebugFilterLogSite> sites)
+        {
+            var state = DebugFilterState.Instance;
+            int l = 0, w = 0, e = 0, a = 0;
+            foreach (var log in sites)
+            {
+                int hits = state.GetHitCount(log);
+                if (hits == 0 || !state.IsLogEnabled(log)) continue;
+                switch (log.Kind)
+                {
+                    case DebugFilterLogKind.Warning: w += hits; break;
+                    case DebugFilterLogKind.Error: e += hits; break;
+                    case DebugFilterLogKind.Assert: a += hits; break;
+                    default: l += hits; break;
+                }
+            }
+            return (l, w, e, a);
+        }
+
         private void DrawFolderRecursive(DebugFilterFolderNode folder, int depth, bool autoExpand)
         {
             if (!FolderHasVisibleContent(folder)) return;
@@ -647,10 +750,13 @@ namespace GameCore.DebugTools.Editor
             bool expanded = autoExpand || !_collapsedKeys.Contains(foldKey);
 
             var (active, total) = state.CountActive(folder, onlyVisibleScripts: true);
+            var (fl, fw, fe, fa) = state.ShowLoggedOnly
+                ? LoggedCounts(CollectFolderLogs(folder))
+                : (folder.LogCount, folder.WarnCount, folder.ErrorCount, folder.AssertCount);
             Rect rowRect = GUILayoutUtility.GetRect(0f, 20f, GUILayout.ExpandWidth(true));
             DrawTriStateRow(
                 rowRect, depth, active, total, expanded, _folderIcon, HighlightMatch(folder.Name),
-                folder.LogCount, folder.WarnCount, folder.ErrorCount, folder.AssertCount,
+                fl, fw, fe, fa,
                 onToggleCheck: next => { state.SetFolderEnabled(folder, next); Repaint(); },
                 onToggleFold: () => ToggleFold(foldKey),
                 onDoubleClick: null,
@@ -676,10 +782,13 @@ namespace GameCore.DebugTools.Editor
             bool expanded = autoExpand || !_collapsedKeys.Contains(foldKey);
 
             var (active, total) = state.CountActive(script);
+            var (sl, sw, se, sa) = state.ShowLoggedOnly
+                ? LoggedCounts(CollectScriptLogs(script))
+                : (script.LogCount, script.WarnCount, script.ErrorCount, script.AssertCount);
             Rect rowRect = GUILayoutUtility.GetRect(0f, 20f, GUILayout.ExpandWidth(true));
             DrawTriStateRow(
                 rowRect, depth, active, total, expanded, _scriptIcon, HighlightMatch(script.ScriptName),
-                script.LogCount, script.WarnCount, script.ErrorCount, script.AssertCount,
+                sl, sw, se, sa,
                 onToggleCheck: next => { state.SetScriptEnabled(script, next); Repaint(); },
                 onToggleFold: () => ToggleFold(foldKey),
                 onDoubleClick: () => OpenInIde(script.FullFilePath, script.AssetPath, 1),

@@ -46,6 +46,8 @@ namespace GameCore.DebugTools.Editor
         public bool AutoRefresh = true;
         public bool IncludeLocalPackages = false;
         public bool ShowLiveHitCounts = true;
+        public bool SyncWithConsole = true;
+        public bool ShowLoggedOnly = true;
         public int GroupMode = 0;
         public string LastUndoBackupDir = string.Empty;
         public List<string> MutedLogIds = new();
@@ -76,6 +78,10 @@ namespace GameCore.DebugTools.Editor
         public bool AutoRefresh { get; set; } = true;
         public bool IncludeLocalPackages { get; set; } = false;
         public bool ShowLiveHitCounts { get; set; } = true;
+        /// <summary>Count hits in Edit Mode too and reset them whenever Unity's Console is cleared.</summary>
+        public bool SyncWithConsole { get; set; } = true;
+        /// <summary>Window lists only log lines that printed since the Console was last cleared (otherwise every line found in code).</summary>
+        public bool ShowLoggedOnly { get; set; } = true;
         public DebugFilterGroupMode GroupMode { get; set; } = DebugFilterGroupMode.FolderTree;
         public string LastUndoBackupDir { get; private set; } = string.Empty;
 
@@ -106,6 +112,8 @@ namespace GameCore.DebugTools.Editor
                     state.AutoRefresh = data.AutoRefresh;
                     state.IncludeLocalPackages = data.IncludeLocalPackages;
                     state.ShowLiveHitCounts = data.ShowLiveHitCounts;
+                    state.SyncWithConsole = data.SyncWithConsole;
+                    state.ShowLoggedOnly = data.ShowLoggedOnly;
                     state.GroupMode = (DebugFilterGroupMode)Mathf.Clamp(data.GroupMode, 0, 3);
                     state.LastUndoBackupDir = data.LastUndoBackupDir ?? string.Empty;
 
@@ -146,6 +154,8 @@ namespace GameCore.DebugTools.Editor
                     AutoRefresh = AutoRefresh,
                     IncludeLocalPackages = IncludeLocalPackages,
                     ShowLiveHitCounts = ShowLiveHitCounts,
+                    SyncWithConsole = SyncWithConsole,
+                    ShowLoggedOnly = ShowLoggedOnly,
                     GroupMode = (int)GroupMode,
                     LastUndoBackupDir = LastUndoBackupDir,
                     MutedLogIds = _mutedLogIds.OrderBy(s => s, StringComparer.OrdinalIgnoreCase).ToList(),
