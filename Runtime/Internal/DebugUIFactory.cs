@@ -87,7 +87,7 @@ namespace GameCore.DebugTools
 
         public static LayoutElement SetFixedHeight(GameObject go, float h)
         {
-            var le = go.GetComponent<LayoutElement>() ?? go.AddComponent<LayoutElement>();
+            var le = go.TryGetComponent(out LayoutElement existing) ? existing : go.AddComponent<LayoutElement>(); // GetComponent + ?? never adds in the Editor (fake null)
             le.minHeight = h;
             le.preferredHeight = h;
             le.flexibleHeight = 0f;
@@ -96,7 +96,7 @@ namespace GameCore.DebugTools
 
         public static LayoutElement SetFixedWidth(GameObject go, float w)
         {
-            var le = go.GetComponent<LayoutElement>() ?? go.AddComponent<LayoutElement>();
+            var le = go.TryGetComponent(out LayoutElement existing) ? existing : go.AddComponent<LayoutElement>(); // GetComponent + ?? never adds in the Editor (fake null)
             le.minWidth = w;
             le.preferredWidth = w;
             le.flexibleWidth = 0f;
